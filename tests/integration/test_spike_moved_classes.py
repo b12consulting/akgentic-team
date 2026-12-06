@@ -17,9 +17,11 @@ is a strict ``xfail`` naming the decision that will make it pass.
   a full copy of the config and no longer validates (F-i). Wanted, not today: the error
   names the class path (D9c). Today: ``AgentCardNotFoundError: No agent card stored for
   role 'Supervisor'``, although the card is stored.
-* With the config class moved in the team's events only (the card still loads), the
-  restore drops that agent and succeeds (F-b): its children are re-parented to the
-  orchestrator, with WARNINGs only. Wanted, not today: an ERROR naming the agent (D9b).
+* With the config class moved in the team's events only (the card still loads), the store
+  skips those ``StartMessage`` events. Today the restore drops the agents and succeeds
+  (F-b): children are re-parented to the orchestrator, with WARNINGs only. Wanted, not
+  today: the restore checks that the loaded log is contiguous and refuses, naming the
+  team and the missing sequence numbers (D9b, option 1 of akgentic-team#232).
 * An upgrade that renames the stored paths back, rewriting only the ``__actor_type__``,
   ``__model__`` and ``__type__`` tags (what ``rename_class`` will do on read, D5),
   restores the whole team, children under their own parent.
@@ -224,32 +226,50 @@ def _move_class_in_team_only(data_dir: Path, cls: type) -> None:
 @pytest.mark.integration
 @pytest.mark.xfail(
     strict=True,
-    reason="D9b not implemented: a skipped StartMessage drops the agent with a WARNING only",
+    reason=(
+        "D9b not implemented: a log with skipped events is restored anyway, "
+        "dropping the agents with a WARNING only"
+    ),
 )
-def test_skipped_start_message_is_reported(
+def test_restore_refuses_a_log_with_skipped_events(
     stopped_team: tuple[Any, Path, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
     """F-b in isolation: the config class is gone from the events, the card still loads.
 
     In a real move the card fails first (the test above); this case isolates what the
-    restorer does with a ``StartMessage`` the store had to skip.
+    restorer does with events the store had to skip. Wanted (D9b): the loaded log is not
+    1..N, so the restore refuses and names the team and the missing sequence numbers.
     """
     actor_system, data_dir, team_id = stopped_team
     _move_class_in_team_only(data_dir, RoutingConfig)
+    with (data_dir / str(team_id) / "events.yaml").open() as f:
+        stored = {doc["sequence"] for doc in yaml.safe_load_all(f)}
+    loaded = {event.sequence for event in YamlEventStore(data_dir).load_events(team_id)}
+    missing = sorted(stored - loaded)
+    assert missing, "the store skipped no event; the setup is wrong"
+    manager = _fresh_manager(actor_system, data_dir)
 
     with caplog.at_level(logging.WARNING):
-        runtime = _fresh_manager(actor_system, data_dir).resume_team(team_id)
+        try:
+            runtime = manager.resume_team(team_id)
+        except Exception as exc:  # noqa: BLE001 - any refusal is inspected below
+            refusal: Exception | None = exc
+        else:
+            refusal = None
+            # What happens today, for the spike record.
+            parents = {name: _parent_name(addr) for name, addr in runtime.addrs.items()}
+            warnings = [
+                r.getMessage()[:160] for r in caplog.records if r.levelno == logging.WARNING
+            ]
+            print(f"\n[S3 events only] skipped sequences {missing}; restored anyway: {parents}")
+            print(f"[S3 events only] warnings: {warnings}")
 
-    # What happened, for the spike record (printed, not asserted: it is not wanted).
-    parents = {name: _parent_name(addr) for name, addr in runtime.addrs.items()}
-    warnings = [r.getMessage()[:160] for r in caplog.records if r.levelno == logging.WARNING]
-    print(f"\n[S3 events only] restored agents and their parents: {parents}")
-    print(f"[S3 events only] warnings: {warnings}")
-
-    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any("supervisor" in r.getMessage() for r in errors), (
-        f"no ERROR naming the dropped agent; restored: {parents}"
-    )
+    assert refusal is not None, f"restored a log missing sequences {missing}"
+    message = str(refusal)
+    assert str(team_id) in message, message
+    assert all(str(seq) in message for seq in missing), (missing, message)
+    process = manager.get_team(team_id)
+    assert process is not None and process.status == TeamStatus.STOPPED
 
 
 # --- The rename upgrade --------------------------------------------------------------
