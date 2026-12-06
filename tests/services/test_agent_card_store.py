@@ -25,7 +25,7 @@ from akgentic.core.agent_state import BaseState
 
 from akgentic.team.manager import TeamManager
 from akgentic.team.models import AgentCardRef, Process, TeamCard, TeamCardMember
-from akgentic.team.ports import AgentCardNotFoundError, EventStore
+from akgentic.team.ports import AgentCardNotFoundError, AgentCardUnreadableError, EventStore
 from akgentic.team.projection import (
     derive_team_projection,
     hash_agent_card,
@@ -284,6 +284,33 @@ class TestResolveAgentCards:
         message = str(excinfo.value)
         assert "Ghost" in message
         assert missing in message
+
+    def test_a_stored_card_that_does_not_load_is_reported_unreadable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D9c: the store skips a card that no longer validates; say so, not "missing"."""
+        store = RecordingEventStore()
+        card = _make_card("@Specialist", "Specialist")
+        store.save_agent_cards([card])
+        card_hash = hash_agent_card(card)
+        # What a real backend does with a card that no longer validates: skip it.
+        monkeypatch.setattr(store, "load_agent_cards", lambda hashes: {})
+
+        with pytest.raises(AgentCardUnreadableError) as excinfo:
+            resolve_agent_cards([AgentCardRef(role="Specialist", card_hash=card_hash)], store)
+
+        message = str(excinfo.value)
+        assert "Specialist" in message and card_hash in message
+        assert "stored but cannot be read" in message
+        assert isinstance(excinfo.value, AgentCardNotFoundError)
+
+    def test_a_missing_hash_is_not_reported_unreadable(self) -> None:
+        store = RecordingEventStore()
+
+        with pytest.raises(AgentCardNotFoundError) as excinfo:
+            resolve_agent_cards([AgentCardRef(role="Ghost", card_hash="b" * 64)], store)
+
+        assert not isinstance(excinfo.value, AgentCardUnreadableError)
 
     def test_the_error_is_a_lookup_error_not_a_value_error(self) -> None:
         """``ValueError`` would be swallowed by the corrupted-document handlers.

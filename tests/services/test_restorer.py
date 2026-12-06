@@ -44,7 +44,12 @@ from akgentic.team.models import (
     TeamStatus,
     spawned_names,
 )
-from akgentic.team.restorer import GRACE_TIMEOUT_SECONDS, TeamRestorer
+from akgentic.team.restorer import (
+    GRACE_TIMEOUT_SECONDS,
+    AgentClassNotFoundError,
+    EventLogIncompleteError,
+    TeamRestorer,
+)
 from tests.conftest import projection_kwargs, seed_agent_cards
 from tests.services.conftest import InMemoryEventStore
 
@@ -1733,11 +1738,17 @@ class TestRebuildAgentsLlmContext:
         # Add EventMessage events for "lead"
         em1 = _make_event_message(lead_agent_id, "lead", "Lead", team_id, event="llm-ev-1")
         em2 = _make_event_message(lead_agent_id, "lead", "Lead", team_id, event="llm-ev-2")
+        # Appended after the last event: the log must stay contiguous (D9b).
+        last = max(pe.sequence for pe in events)
         event_store.save_event(
-            PersistedEvent(team_id=team_id, sequence=100, event=em1, timestamp=datetime.now(UTC))
+            PersistedEvent(
+                team_id=team_id, sequence=last + 1, event=em1, timestamp=datetime.now(UTC)
+            )
         )
         event_store.save_event(
-            PersistedEvent(team_id=team_id, sequence=101, event=em2, timestamp=datetime.now(UTC))
+            PersistedEvent(
+                team_id=team_id, sequence=last + 2, event=em2, timestamp=datetime.now(UTC)
+            )
         )
 
         restorer = TeamRestorer(actor_system, event_store)
@@ -3433,3 +3444,117 @@ class TestTheRestorerNamesWhichFaultItFound:
             restorer.restore(process)
 
         assert str(empty.value) != str(no_orch.value)
+
+
+# ---------------------------------------------------------------------------
+# Tests: restore errors by name (D9a, D9b; akgentic-team#232)
+# ---------------------------------------------------------------------------
+
+
+def _drop_start_message(event_store: InMemoryEventStore, agent_name: str) -> int:
+    """Remove *agent_name*'s StartMessage from what the store returns; return its sequence.
+
+    Stands in for an event the store skipped because it no longer validates.
+    """
+    for index, doc in enumerate(event_store._event_dicts):
+        event = doc["event"]
+        sender = event.get("sender") or {}
+        if str(event.get("__model__", "")).endswith(".StartMessage") and (
+            sender.get("name") == agent_name
+        ):
+            del event_store._event_dicts[index]
+            return int(doc["sequence"])
+    raise AssertionError(f"no StartMessage for {agent_name}")
+
+
+class TestRestorerIncompleteLog:
+    """D9b: a log that is not 1..N is refused by default, and named."""
+
+    def test_gap_refuses_before_spawning_any_actor(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+    ) -> None:
+        import pykka
+
+        team_id, process = _populate_stopped_team(
+            event_store, extra_members=[("hired-one", "Specialist"), ("hired-two", "Specialist")]
+        )
+        missing = _drop_start_message(event_store, "hired-one")
+        actors_before = len(pykka.ActorRegistry.get_all())
+
+        with pytest.raises(EventLogIncompleteError) as excinfo:
+            TeamRestorer(actor_system, event_store).restore(process)
+
+        assert excinfo.value.team_id == team_id
+        assert excinfo.value.missing == [missing]
+        message = str(excinfo.value)
+        assert str(team_id) in message and f"sequence {missing} " in message
+        assert "allow_incomplete_log=True" in message
+        assert len(pykka.ActorRegistry.get_all()) == actors_before
+
+    def test_gap_allowed_restores_without_the_agent_and_logs_an_error(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _, process = _populate_stopped_team(
+            event_store, extra_members=[("hired-one", "Specialist"), ("hired-two", "Specialist")]
+        )
+        missing = _drop_start_message(event_store, "hired-one")
+
+        with caplog.at_level("ERROR", logger="akgentic.team.restorer"):
+            runtime = TeamRestorer(actor_system, event_store).restore(
+                process, allow_incomplete_log=True
+            )
+
+        assert "hired-one" not in runtime.addrs
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert any(f"sequence {missing} " in e and "incomplete" in e for e in errors), errors
+
+    def test_skipped_last_event_is_caught_from_the_stores_max_sequence(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A database store's max comes from the raw rows, so a skipped tail shows."""
+        _, process = _populate_stopped_team(event_store)
+        last = event_store.get_max_sequence(process.team_id)
+        monkeypatch.setattr(event_store, "get_max_sequence", lambda team_id: last + 1)
+
+        with pytest.raises(EventLogIncompleteError) as excinfo:
+            TeamRestorer(actor_system, event_store).restore(process)
+
+        assert excinfo.value.missing == [last + 1]
+
+    def test_many_missing_sequences_are_listed_up_to_a_limit(self) -> None:
+        missing = list(range(2, 40))
+        error = EventLogIncompleteError(uuid.uuid4(), missing, last=40)
+        assert error.missing == missing
+        assert "sequences 2, 3," in str(error) and "and 18 more" in str(error)
+
+
+class TestRestorerUnimportableAgentClass:
+    """D9a: an agent class that cannot be imported is named, with the agent."""
+
+    def test_error_names_agent_id_and_class_path(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+    ) -> None:
+        _, process = _populate_stopped_team(event_store)
+
+        with patch(
+            "akgentic.team.restorer.import_class",
+            side_effect=ModuleNotFoundError("No module named 'gone'"),
+        ):
+            with pytest.raises(AgentClassNotFoundError) as excinfo:
+                TeamRestorer(actor_system, event_store).restore(process)
+
+        message = str(excinfo.value)
+        assert "'lead'" in message and "No module named 'gone'" in message
+        assert f"{StubAgent.__module__}.{StubAgent.__qualname__}" in message
+        assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+        assert isinstance(excinfo.value, ImportError)

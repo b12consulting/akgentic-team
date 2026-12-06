@@ -353,20 +353,24 @@ class TestLifecycleIntegration:
         em2.sender = ActorAddressProxy(addr_dict)
         em2.team_id = team_id
 
-        event_store.save_event(
-            PersistedEvent(
-                team_id=team_id, sequence=9000, event=em1,
-                timestamp=datetime.now(UTC),
-            )
-        )
-        event_store.save_event(
-            PersistedEvent(
-                team_id=team_id, sequence=9001, event=em2,
-                timestamp=datetime.now(UTC),
-            )
-        )
-
         manager.stop_team(team_id)
+
+        # Appended after the last stored event, once the team is stopped, so the
+        # log stays contiguous (the restore refuses a gap) and no live subscriber
+        # can take the same sequence numbers.
+        last = event_store.get_max_sequence(team_id)
+        event_store.save_event(
+            PersistedEvent(
+                team_id=team_id, sequence=last + 1, event=em1,
+                timestamp=datetime.now(UTC),
+            )
+        )
+        event_store.save_event(
+            PersistedEvent(
+                team_id=team_id, sequence=last + 2, event=em2,
+                timestamp=datetime.now(UTC),
+            )
+        )
 
         # Track init_llm_context calls during resume
         init_llm_calls: dict[str, list[Any]] = {}

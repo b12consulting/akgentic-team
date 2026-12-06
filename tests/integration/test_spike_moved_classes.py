@@ -10,24 +10,28 @@ agent cards) is changed to a path that no longer exists. Then the team is resume
 Every test asserts the behaviour the design WANTS. A case the framework does not do yet
 is a strict ``xfail`` naming the decision that will make it pass.
 
-* A moved agent class makes the whole restore roll back (F-a). Wanted and today: the
-  team stays stopped with no actor left running. Wanted, not today: the error names the
-  agent and the missing class path (D9a). Today: ``ModuleNotFoundError``, nothing more.
-* A moved config class ALSO rolls the whole restore back, because the agent card holds
-  a full copy of the config and no longer validates (F-i). Wanted, not today: the error
-  names the class path (D9c). Today: ``AgentCardNotFoundError: No agent card stored for
-  role 'Supervisor'``, although the card is stored.
+* A moved agent class makes the whole restore roll back (F-a): the team stays stopped
+  with no actor left running, and the error names the agent, its id and the missing
+  class path (D9a, ``AgentClassNotFoundError``).
+* A moved config class ALSO rolls the whole restore back. The store skips the agent's
+  ``StartMessage``, so the log has a gap and the restore refuses, naming the missing
+  sequence number (D9b, ``EventLogIncompleteError``).
+* With the class moved in the stored card only, the card no longer validates (F-i).
+  The restore reports it as stored but unreadable, naming the role and the hash (D9c,
+  ``AgentCardUnreadableError``; before, "No agent card stored"). Wanted, not today: the
+  class path in the error too, which needs the store hook (D1).
 * With the config class moved in the team's events only (the card still loads), the store
-  skips those ``StartMessage`` events. Today the restore drops the agents and succeeds
-  (F-b): children are re-parented to the orchestrator, with WARNINGs only. Wanted, not
-  today: the restore checks that the loaded log is contiguous and refuses, naming the
-  team and the missing sequence numbers (D9b, option 1 of akgentic-team#232).
+  skips that ``StartMessage``. Before D9b the restore dropped the agent and succeeded
+  (F-b), re-parenting its children to the orchestrator with WARNINGs only. Now it
+  checks that the loaded log is contiguous and refuses, naming the team and the missing
+  sequence numbers (D9b, option 1 of akgentic-team#232).
 * An upgrade that renames the stored paths back, rewriting only the ``__actor_type__``,
   ``__model__`` and ``__type__`` tags (what ``rename_class`` will do on read, D5),
   restores the whole team, children under their own parent.
 
 Spike result (2026-12-06, akgentic-team 1.13.0, akgentic-core 1.5.15): 3 passed,
-3 xfailed, each xfail failing on its own assertion.
+3 xfailed, each xfail failing on its own assertion. With D9a, D9b and the first half
+of D9c built on this branch: 6 passed, 1 xfailed (the class path in the card error).
 
 The rename is applied to the raw YAML before the restore, because the upgrader hook
 (D1) does not exist yet; the effect on what the restore reads is the same.
@@ -46,7 +50,13 @@ import pytest
 import yaml
 from akgentic.core.actor_system_impl import ActorSystem
 
-from akgentic.team import TeamCard, TeamManager, TeamStatus, YamlEventStore
+from akgentic.team import (
+    AgentCardUnreadableError,
+    TeamCard,
+    TeamManager,
+    TeamStatus,
+    YamlEventStore,
+)
 
 from .conftest import RoutingAgent, RoutingConfig, get_actor_from_addr
 
@@ -158,10 +168,6 @@ def test_moved_agent_class_rolls_back_whole_team(stopped_team: tuple[Any, Path, 
 
 
 @pytest.mark.integration
-@pytest.mark.xfail(
-    strict=True,
-    reason="D9a not implemented: the error is a bare import error, not naming the agent",
-)
 def test_moved_agent_class_error_names_agent_and_path(
     stopped_team: tuple[Any, Path, Any],
 ) -> None:
@@ -172,6 +178,7 @@ def test_moved_agent_class_error_names_agent_and_path(
         _fresh_manager(actor_system, data_dir).resume_team(team_id)
 
     message = str(excinfo.value)
+    print(f"\n[S3 agent class] {type(excinfo.value).__name__}: {message}")
     assert "supervisor" in message and _old_path(RoutingAgent) in message, message
 
 
@@ -194,17 +201,40 @@ def test_moved_config_class_rolls_back_whole_team(stopped_team: tuple[Any, Path,
     assert len(pykka.ActorRegistry.get_all()) == live_before, "restore left actors running"
 
 
+def _move_class_in_cards_only(data_dir: Path, cls: type) -> None:
+    """The card alone no longer validates; the events still do.
+
+    With the class moved everywhere, the contiguity check (D9b) refuses first, naming
+    the skipped ``StartMessage``. This isolates what the restore says about the card.
+    """
+    hits = _rewrite_store(data_dir / "agent_cards", _path(cls), _old_path(cls))
+    assert hits, f"no stored card refers to {_path(cls)}"
+
+
+@pytest.mark.integration
+def test_unreadable_card_is_reported_as_unreadable(stopped_team: tuple[Any, Path, Any]) -> None:
+    actor_system, data_dir, team_id = stopped_team
+    _move_class_in_cards_only(data_dir, RoutingConfig)
+
+    with pytest.raises(AgentCardUnreadableError) as excinfo:
+        _fresh_manager(actor_system, data_dir).resume_team(team_id)
+
+    message = str(excinfo.value)
+    print(f"\n[S3 card only] {type(excinfo.value).__name__}: {message}")
+    assert "'Supervisor'" in message and "stored but cannot be read" in message
+
+
 @pytest.mark.integration
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "D9c not implemented: a stored card that no longer validates is reported as "
-        "'No agent card stored', not as an unreadable card naming the class"
+        "D9c, second half: the error names role and hash but not the class path; "
+        "that needs the store hook (D1), which sees the raw card"
     ),
 )
-def test_moved_config_class_error_names_path(stopped_team: tuple[Any, Path, Any]) -> None:
+def test_unreadable_card_error_names_the_class_path(stopped_team: tuple[Any, Path, Any]) -> None:
     actor_system, data_dir, team_id = stopped_team
-    _move_class(data_dir, RoutingConfig)
+    _move_class_in_cards_only(data_dir, RoutingConfig)
 
     with pytest.raises(Exception) as excinfo:
         _fresh_manager(actor_system, data_dir).resume_team(team_id)
@@ -224,13 +254,6 @@ def _move_class_in_team_only(data_dir: Path, cls: type) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "D9b not implemented: a log with skipped events is restored anyway, "
-        "dropping the agents with a WARNING only"
-    ),
-)
 def test_restore_refuses_a_log_with_skipped_events(
     stopped_team: tuple[Any, Path, Any], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -266,6 +289,7 @@ def test_restore_refuses_a_log_with_skipped_events(
 
     assert refusal is not None, f"restored a log missing sequences {missing}"
     message = str(refusal)
+    print(f"\n[S3 events only] {type(refusal).__name__}: {message}")
     assert str(team_id) in message, message
     assert all(str(seq) in message for seq in missing), (missing, message)
     process = manager.get_team(team_id)

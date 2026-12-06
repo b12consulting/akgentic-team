@@ -32,6 +32,7 @@ from akgentic.team.models import (
 )
 from akgentic.team.ports import (
     AgentCardNotFoundError,
+    AgentCardUnreadableError,
     EventLogUnreadableError,
     EventNotFoundError,
     EventStore,
@@ -47,7 +48,11 @@ from akgentic.team.projection import (
 )
 from akgentic.team.reference_metadata import ReferenceTeamMetadata
 from akgentic.team.repositories import YamlEventStore
-from akgentic.team.restorer import TeamRestorer
+from akgentic.team.restorer import (
+    AgentClassNotFoundError,
+    EventLogIncompleteError,
+    TeamRestorer,
+)
 from akgentic.team.subscriber import PersistenceSubscriber
 
 __version__ = "1.0.0-alpha.2"
@@ -55,12 +60,15 @@ __version__ = "1.0.0-alpha.2"
 __all__: list[str] = [
     "__version__",
     "AgentCardEntry",
+    "AgentClassNotFoundError",
     "AgentCardNotFoundError",
     "AgentCardRef",
+    "AgentCardUnreadableError",
     "AgentRef",
     "AgentStateSnapshot",
     "DeleteMode",
     "DescriptionOrigin",
+    "EventLogIncompleteError",
     "EventLogUnreadableError",
     "EventNotFoundError",
     "EventStore",

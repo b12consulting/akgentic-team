@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from pydantic import Field
 
@@ -31,7 +31,7 @@ from akgentic.team.models import (
     TeamCardMember,
     spawned_names,
 )
-from akgentic.team.ports import AgentCardNotFoundError
+from akgentic.team.ports import AgentCardNotFoundError, AgentCardUnreadableError
 
 if TYPE_CHECKING:
     from akgentic.team.ports import EventStore
@@ -140,6 +140,8 @@ def resolve_agent_cards(refs: list[AgentCardRef], store: EventStore) -> list[Age
         One card per ref, in the same order.
 
     Raises:
+        AgentCardUnreadableError: If the store holds a ref's card but cannot read
+            it (it no longer validates), naming the role and the hash.
         AgentCardNotFoundError: If any ref's hash is absent from the store,
             naming the first unresolved ref's role AND hash. A team that cannot
             describe one of its agents must refuse to restore (FR14).
@@ -149,10 +151,27 @@ def resolve_agent_cards(refs: list[AgentCardRef], store: EventStore) -> list[Age
     for ref in refs:
         stored = resolved.get(ref.card_hash)
         if stored is None:
-            msg = f"No agent card stored for role '{ref.role}' at hash {ref.card_hash}"
-            raise AgentCardNotFoundError(msg)
+            _raise_unresolved(ref, store)
         cards.append(stored.model_copy(update={_HIREABLE_FIELD: ref.can_be_hired}))
     return cards
+
+
+def _raise_unresolved(ref: AgentCardRef, store: EventStore) -> NoReturn:
+    """Raise the right error for a ref the store did not resolve.
+
+    Only reached on failure, so the extra ``list_agent_card_entries`` round trip
+    costs nothing on the normal path. It enumerates blobs without validating them,
+    which is what tells "stored but unreadable" from "not stored".
+    """
+    if any(entry.card_hash == ref.card_hash for entry in store.list_agent_card_entries()):
+        msg = (
+            f"The agent card for role '{ref.role}' at hash {ref.card_hash} is stored but "
+            "cannot be read: it no longer validates, often because a class it names has "
+            "moved or been removed. The store's ERROR log names the cause"
+        )
+        raise AgentCardUnreadableError(msg)
+    msg = f"No agent card stored for role '{ref.role}' at hash {ref.card_hash}"
+    raise AgentCardNotFoundError(msg)
 
 
 class TeamProjection(SerializableBaseModel):

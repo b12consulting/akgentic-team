@@ -337,7 +337,7 @@ class TeamManager:
         # Cleanup runtime tracking
         self._runtimes.pop(team_id, None)
 
-    def resume_team(self, team_id: uuid.UUID) -> TeamRuntime:
+    def resume_team(self, team_id: uuid.UUID, *, allow_incomplete_log: bool = False) -> TeamRuntime:
         """Resume a stopped team by restoring from persisted EventStore data.
 
         Loads the Process, validates state machine (only STOPPED teams may
@@ -346,6 +346,11 @@ class TeamManager:
 
         Args:
             team_id: The team identifier to resume.
+            allow_incomplete_log: Restore even if the event log has missing
+                sequence numbers, logging them at ERROR. Off by default, so such a
+                team is refused with ``EventLogIncompleteError``: rebuilding it
+                would produce a different team from the one that was stopped. Turn
+                it on only after looking at the gap.
 
         Returns:
             A TeamRuntime handle to the resumed team.
@@ -360,6 +365,11 @@ class TeamManager:
                 event store is at fault rather than the orchestrator. This is
                 the entry point an out-of-package caller reaches the error
                 through, which is why it is exported from ``akgentic.team``.
+            EventLogIncompleteError: If the event log has missing sequence
+                numbers and ``allow_incomplete_log`` is off. Raised before any
+                agent is spawned.
+            AgentClassNotFoundError: If an agent's stored class cannot be
+                imported; the restore is rolled back.
         """
         process = self._event_store.load_team(team_id)
         if process is None:
@@ -397,7 +407,9 @@ class TeamManager:
             sub.set_restoring(team_id, True)
 
         try:
-            runtime = restorer.restore(process, subscribers=all_subs)
+            runtime = restorer.restore(
+                process, subscribers=all_subs, allow_incomplete_log=allow_incomplete_log
+            )
         except Exception:
             # Same reason as create_team: nothing dispatches on_stop to a
             # subscriber whose team never came back up, so cancel its countdown

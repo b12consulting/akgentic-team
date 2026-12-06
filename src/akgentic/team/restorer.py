@@ -42,6 +42,75 @@ _TOOL_ACTOR_ROLE = "ToolActor"
 # backstop guarantees it is set within ~this many seconds.
 GRACE_TIMEOUT_SECONDS = STOP_TIMEOUT
 
+# How many missing sequence numbers an EventLogIncompleteError lists by number.
+_MAX_LISTED_SEQUENCES = 20
+
+
+class EventLogIncompleteError(RuntimeError):
+    """Raised when a team's event log is not contiguous, so it cannot be restored.
+
+    Sequence numbers are assigned ``+1`` per event from 1, so a complete log is
+    exactly ``1..N``. A missing number is an event the store skipped because it no
+    longer validates, or one that was never written. Rebuilding from such a log
+    produces a different team from the one that was stopped: an agent left out, a
+    stopped agent back, a gap in the history. So the restore refuses (D9b of the
+    design "Old teams on new code"; option 1 of akgentic-team#232).
+
+    Reads for display stay tolerant: only the restore checks. An operator who has
+    looked at the gap can restore anyway with
+    ``TeamManager.resume_team(team_id, allow_incomplete_log=True)``.
+
+    Deliberately NOT a ``ValueError`` or ``LookupError``, for the reasons
+    ``EventLogUnreadableError`` gives.
+
+    Attributes:
+        team_id: The team whose log is incomplete.
+        missing: Every missing sequence number, ascending.
+    """
+
+    def __init__(self, team_id: uuid.UUID, missing: list[int], last: int) -> None:
+        self.team_id = team_id
+        self.missing = missing
+        super().__init__(
+            f"Cannot restore team {team_id}: its event log is missing "
+            f"{_describe_sequences(missing)} of 1..{last}. Each missing event was "
+            "skipped by the store because it no longer validates (see the store's "
+            "WARNING log), or was never written. Restoring would rebuild a different "
+            "team. To restore anyway: resume_team(team_id, allow_incomplete_log=True)"
+        )
+
+
+class AgentClassNotFoundError(ImportError):
+    """Raised when a restored agent's class can no longer be imported.
+
+    Subclasses ``ImportError`` so callers already catching the bare import error
+    keep working; the message adds what the bare one lacks: which agent, its id,
+    and the stored class path (D9a).
+    """
+
+
+def _describe_sequences(missing: list[int]) -> str:
+    """``sequence 3`` / ``sequences 3, 7`` / the first 20 and a count of the rest."""
+    noun = "sequence" if len(missing) == 1 else "sequences"
+    listed = ", ".join(str(seq) for seq in missing[:_MAX_LISTED_SEQUENCES])
+    rest = len(missing) - _MAX_LISTED_SEQUENCES
+    return f"{noun} {listed}" + (f" and {rest} more" if rest > 0 else "")
+
+
+def _missing_sequences(events: list[PersistedEvent], stored_last: int) -> tuple[list[int], int]:
+    """Return the sequence numbers absent from ``1..N``, and ``N``.
+
+    ``N`` is the larger of the highest loaded sequence and ``stored_last``, the
+    store's own ``get_max_sequence``. Taking it from the store as well catches a
+    skipped LAST event, which the loaded events alone cannot show: the Mongo and
+    Postgres stores answer from the raw rows, including ones that no longer
+    validate. The YAML store derives it from the loaded events, so there a skipped
+    last event stays invisible.
+    """
+    present = {event.sequence for event in events}
+    last = max(max(present, default=0), stored_last)
+    return [seq for seq in range(1, last + 1) if seq not in present], last
+
 
 @dataclass
 class _RebuildResult:
@@ -86,6 +155,8 @@ class TeamRestorer:
         self,
         process: Process,
         subscribers: list[EventSubscriber] | None = None,
+        *,
+        allow_incomplete_log: bool = False,
     ) -> TeamRuntime:
         """Execute the 3-phase restore protocol.
 
@@ -95,11 +166,19 @@ class TeamRestorer:
                 orchestrator. Created by TeamManager (includes PersistenceSubscriber
                 and shared subscribers). No subscriber creation happens inside
                 the restorer.
+            allow_incomplete_log: Restore even if the event log is not contiguous.
+                Off by default: the restore then refuses with
+                ``EventLogIncompleteError``. On, it logs an ERROR naming the
+                missing sequence numbers and every agent that later events refer
+                to but whose ``StartMessage`` is missing, and continues.
 
         Returns:
             A TeamRuntime for the rebuilt team.
 
         Raises:
+            EventLogIncompleteError: If the event log is not contiguous and
+                ``allow_incomplete_log`` is off. Raised before any actor is spawned.
+            AgentClassNotFoundError: If an agent's stored class cannot be imported.
             Exception: If any phase fails, all spawned actors are torn down
                 and the original exception is re-raised.
         """
@@ -109,6 +188,7 @@ class TeamRestorer:
         try:
             # Phase 1: Load persisted data
             events, agent_states = self._load_persisted_data(team_id)
+            self._check_contiguous(team_id, events, allow_incomplete_log=allow_incomplete_log)
 
             # Phase 2: Rebuild agents from event log
             result = self._rebuild_agents(
@@ -179,6 +259,48 @@ class TeamRestorer:
         events.sort(key=lambda e: e.sequence)
         agent_states = self._event_store.load_agent_states(team_id)
         return events, agent_states
+
+    def _check_contiguous(
+        self, team_id: uuid.UUID, events: list[PersistedEvent], *, allow_incomplete_log: bool
+    ) -> None:
+        """Refuse a log that is not ``1..N``, or log the gap loudly when allowed to.
+
+        Args:
+            team_id: The team being restored.
+            events: The events phase 1 loaded.
+            allow_incomplete_log: Log at ERROR and continue instead of raising.
+
+        Raises:
+            EventLogIncompleteError: If sequence numbers are missing and
+                ``allow_incomplete_log`` is off.
+        """
+        stored_last = self._event_store.get_max_sequence(team_id)
+        missing, last = _missing_sequences(events, stored_last)
+        if not missing:
+            return
+        if not allow_incomplete_log:
+            raise EventLogIncompleteError(team_id, missing, last)
+        started = {
+            pe.event.sender.agent_id
+            for pe in events
+            if isinstance(pe.event, StartMessage) and pe.event.sender is not None
+        }
+        unstarted = sorted(
+            {
+                pe.event.sender.name
+                for pe in events
+                if pe.event.sender is not None and pe.event.sender.agent_id not in started
+            }
+        )
+        logger.error(
+            "Restoring team %s from an incomplete event log (allow_incomplete_log): "
+            "missing %s of 1..%d. Agents referenced by later events whose StartMessage "
+            "is missing, and which will not be restored: %s",
+            team_id,
+            _describe_sequences(missing),
+            last,
+            ", ".join(unstarted) or "none",
+        )
 
     def _determine_live_agents(
         self, events: list[PersistedEvent]
@@ -318,9 +440,17 @@ class TeamRestorer:
             if sm.sender is None:  # pragma: no cover – filtered earlier
                 continue
             sender_type = sm.sender.serialize().get("__actor_type__", "")
-            agent_class: type[Akgent[Any, Any]] = import_class(sender_type)
             agent_name = sm.sender.name
             original_agent_id = sm.sender.agent_id
+            try:
+                agent_class: type[Akgent[Any, Any]] = import_class(sender_type)
+            except (ImportError, AttributeError) as exc:
+                msg = (
+                    f"Cannot restore agent '{agent_name}' ({original_agent_id}): its "
+                    f"class {sender_type} cannot be imported ({exc}). If the class "
+                    "moved or was removed, ship an upgrade that renames or tombstones it"
+                )
+                raise AgentClassNotFoundError(msg) from exc
 
             config = sm.config.model_copy()
 

@@ -1245,9 +1245,10 @@ def test_resume_team_registers_an_idle_stop_subscriber(
         restorer: TeamRestorer,
         process: Process,
         subscribers: list[EventSubscriber] | None = None,
+        **kwargs: Any,
     ) -> TeamRuntime:
         captured.append(list(subscribers or []))
-        return real_restore(restorer, process, subscribers)
+        return real_restore(restorer, process, subscribers, **kwargs)
 
     monkeypatch.setattr(manager_module.TeamRestorer, "restore", _capturing_restore)
 
@@ -1343,6 +1344,7 @@ def test_failed_resume_leaves_no_armed_countdown(
         restorer: TeamRestorer,
         process: Process,
         subscribers: list[EventSubscriber] | None = None,
+        **kwargs: Any,
     ) -> TeamRuntime:
         msg = "restore failed"
         raise RuntimeError(msg)

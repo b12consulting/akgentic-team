@@ -62,6 +62,22 @@ class AgentCardNotFoundError(LookupError):
     """
 
 
+class AgentCardUnreadableError(AgentCardNotFoundError):
+    """Raised when the store holds an ``AgentCardRef``'s card but cannot read it.
+
+    The store skips a card that no longer validates — most often because a class
+    it names has moved or been removed — so it looks absent to the resolver.
+    :func:`akgentic.team.projection.resolve_agent_cards` tells the two apart with
+    ``list_agent_card_entries``, which enumerates blobs without validating them,
+    and raises this instead of "No agent card stored" (D9c of the design "Old
+    teams on new code").
+
+    A subclass of ``AgentCardNotFoundError``, so every handler that catches that
+    still catches this. The message names the role and the hash; the store's
+    ERROR log names the cause.
+    """
+
+
 class EventStore(Protocol):
     """Typed persistence surface for team event sourcing.
 
