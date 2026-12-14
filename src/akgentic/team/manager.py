@@ -475,7 +475,12 @@ class TeamManager:
         The stored status and ``_runtimes`` can disagree; trusting the status
         alone and dropping the runtime would leak its actors and skip
         ``on_stop``. The runtime is popped first: the pop is the claim, so two
-        concurrent stop/delete calls cannot both tear down the same runtime.
+        concurrent calls through this helper cannot both tear down the same
+        runtime. The ``RUNNING`` path of ``stop_team`` does not claim this way
+        (it pops only after persisting ``STOPPED``), so a call landing in that
+        window can still re-tear-down an orchestrator that is already down; the
+        teardown is best-effort and that costs a spurious WARNING and an extra
+        ``deregister_team``.
 
         Returns:
             ``True`` iff a tracked runtime was torn down.

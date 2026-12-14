@@ -1862,7 +1862,7 @@ def _live_team_stored_as(
     """Create a live team, then persist *status* while its runtime stays tracked."""
     registry = MagicMock(spec=NullServiceRegistry)
     instance_id = uuid.uuid4()
-    recording = recording or RecordingSubscriber()
+    recording = recording if recording is not None else RecordingSubscriber()
     mgr = TeamManager(
         actor_system=actor_system,
         event_store=event_store,
@@ -2011,3 +2011,31 @@ class TestStopAndDeleteTearDownATrackedRuntime:
         assert "on_stop" in log
         assert "delete_team" in log
         assert log.index("on_stop") < log.index("delete_team")
+
+    @pytest.mark.parametrize("operation", ["stop_team", "delete_team"])
+    def test_the_runtime_is_claimed_before_it_is_torn_down(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        operation: str,
+    ) -> None:
+        """The tracked runtime is already popped when its teardown starts.
+
+        The pop is the claim a concurrent stop/delete relies on. A helper that
+        reads the runtime, tears it down and only then pops it is still tracking
+        it during the teardown, so a second caller could claim it too.
+        """
+        team = _live_team_stored_as(actor_system, event_store, TeamStatus.STOPPED)
+        team_id = team.runtime.id
+        real_teardown = team.manager._teardown_team
+        tracked_during_teardown: list[bool] = []
+
+        def _spy(tid: uuid.UUID, runtime: TeamRuntime) -> None:
+            tracked_during_teardown.append(tid in team.manager._runtimes)
+            real_teardown(tid, runtime)
+
+        with patch.object(team.manager, "_teardown_team", side_effect=_spy):
+            getattr(team.manager, operation)(team_id)
+
+        assert tracked_during_teardown == [False]
+        _assert_torn_down(team)
