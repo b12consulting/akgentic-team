@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1808,3 +1809,205 @@ class TestTeardownWaitsOnStopEvent:
         assert grace_consts == ["GRACE_TIMEOUT_SECONDS"], (
             f"Unexpected grace constants in manager module: {grace_consts}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests: stop/delete tear down a runtime still tracked for a non-RUNNING team
+# ---------------------------------------------------------------------------
+
+
+class _CallOrderStore(InMemoryEventStore):
+    """Records delete_team into a shared log, alongside a subscriber's on_stop."""
+
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self._log = log
+
+    def delete_team(self, team_id: uuid.UUID) -> None:
+        """Log the purge, then purge."""
+        self._log.append("delete_team")
+        super().delete_team(team_id)
+
+
+class _CallOrderSubscriber(RecordingSubscriber):
+    """Records on_stop into the same shared log as ``_CallOrderStore``."""
+
+    def __init__(self, log: list[str]) -> None:
+        super().__init__()
+        self._log = log
+
+    def on_stop(self, team_id: uuid.UUID) -> None:
+        """Log the stop, then record it."""
+        self._log.append("on_stop")
+        super().on_stop(team_id)
+
+
+class _TrackedTeam(NamedTuple):
+    """A live team whose store row was flipped away from RUNNING."""
+
+    manager: TeamManager
+    runtime: TeamRuntime
+    registry: MagicMock
+    recording: RecordingSubscriber
+    instance_id: uuid.UUID
+    before: Process
+
+
+def _live_team_stored_as(
+    actor_system: ActorSystem,
+    event_store: InMemoryEventStore,
+    status: TeamStatus,
+    recording: RecordingSubscriber | None = None,
+) -> _TrackedTeam:
+    """Create a live team, then persist *status* while its runtime stays tracked."""
+    registry = MagicMock(spec=NullServiceRegistry)
+    instance_id = uuid.uuid4()
+    recording = recording or RecordingSubscriber()
+    mgr = TeamManager(
+        actor_system=actor_system,
+        event_store=event_store,
+        service_registry=registry,
+        subscribers=[recording],
+        instance_id=instance_id,
+    )
+    runtime = mgr.create_team(_make_team_card())
+    stored = event_store.load_team(runtime.id)
+    assert stored is not None
+    event_store.save_team(stored.model_copy(update={"status": status}))
+    before = event_store.load_team(runtime.id)
+    assert before is not None
+    event_store.write_calls.clear()
+    registry.reset_mock()
+    return _TrackedTeam(mgr, runtime, registry, recording, instance_id, before)
+
+
+def _mismatch_warnings(
+    caplog: pytest.LogCaptureFixture, team_id: uuid.UUID, status: TeamStatus
+) -> list[logging.LogRecord]:
+    """The tracked-runtime WARNINGs naming *team_id* and *status*.
+
+    Matching ``still tracked`` keeps the existing rejection WARNINGs out:
+    "Delete rejected: team ... is already deleted" also names the status.
+    """
+    return [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.name == "akgentic.team.manager"
+        and str(team_id) in r.getMessage()
+        and status.value in r.getMessage()
+        and "still tracked" in r.getMessage()
+    ]
+
+
+def _assert_torn_down(team: _TrackedTeam) -> None:
+    """The orchestrator stopped, on_stop fanned out, and the runtime is untracked."""
+    team_id = team.runtime.id
+    assert not team.runtime.orchestrator_addr.is_alive()
+    assert team_id in team.recording.stopped_team_ids
+    assert team_id not in team.manager._runtimes
+
+
+class TestStopAndDeleteTearDownATrackedRuntime:
+    """A runtime still tracked for a non-RUNNING team is torn down, never dropped."""
+
+    def test_delete_on_stopped_tears_down_the_tracked_runtime(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """delete_team on STOPPED: teardown, WARNING, purge, deregister once."""
+        team = _live_team_stored_as(actor_system, event_store, TeamStatus.STOPPED)
+        team_id = team.runtime.id
+
+        with caplog.at_level(logging.WARNING, logger="akgentic.team.manager"):
+            team.manager.delete_team(team_id)
+
+        _assert_torn_down(team)
+        assert len(_mismatch_warnings(caplog, team_id, TeamStatus.STOPPED)) == 1
+        assert event_store.load_team(team_id) is None
+        team.registry.deregister_team.assert_called_once_with(team.instance_id, team_id)
+
+    def test_delete_on_deleted_tears_down_then_raises(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """delete_team on DELETED: teardown, WARNING, same ValueError, no purge."""
+        team = _live_team_stored_as(actor_system, event_store, TeamStatus.DELETED)
+        team_id = team.runtime.id
+
+        with (
+            caplog.at_level(logging.WARNING, logger="akgentic.team.manager"),
+            pytest.raises(ValueError, match="already deleted"),
+        ):
+            team.manager.delete_team(team_id)
+
+        _assert_torn_down(team)
+        assert len(_mismatch_warnings(caplog, team_id, TeamStatus.DELETED)) == 1
+        stored = event_store.load_team(team_id)
+        assert stored is not None
+        assert stored.status == TeamStatus.DELETED
+        team.registry.deregister_team.assert_not_called()
+
+    def test_stop_on_stopped_tears_down_and_deregisters_without_resaving(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """stop_team on STOPPED: teardown, WARNING, deregister once, no re-save."""
+        team = _live_team_stored_as(actor_system, event_store, TeamStatus.STOPPED)
+        team_id = team.runtime.id
+
+        with caplog.at_level(logging.WARNING, logger="akgentic.team.manager"):
+            team.manager.stop_team(team_id)
+
+        _assert_torn_down(team)
+        assert len(_mismatch_warnings(caplog, team_id, TeamStatus.STOPPED)) == 1
+        assert "save_team" not in event_store.write_calls
+        stored = event_store.load_team(team_id)
+        assert stored is not None
+        assert stored.status == TeamStatus.STOPPED
+        assert stored.updated_at == team.before.updated_at
+        team.registry.deregister_team.assert_called_once_with(team.instance_id, team_id)
+
+    def test_stop_on_deleted_tears_down_then_raises(
+        self,
+        actor_system: ActorSystem,
+        event_store: InMemoryEventStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """stop_team on DELETED: teardown, WARNING, same ValueError, nothing written."""
+        team = _live_team_stored_as(actor_system, event_store, TeamStatus.DELETED)
+        team_id = team.runtime.id
+
+        with (
+            caplog.at_level(logging.WARNING, logger="akgentic.team.manager"),
+            pytest.raises(ValueError, match="no longer exists"),
+        ):
+            team.manager.stop_team(team_id)
+
+        _assert_torn_down(team)
+        assert len(_mismatch_warnings(caplog, team_id, TeamStatus.DELETED)) == 1
+        assert "save_team" not in event_store.write_calls
+        team.registry.deregister_team.assert_not_called()
+
+    def test_delete_tears_down_before_the_store_purge(
+        self,
+        actor_system: ActorSystem,
+    ) -> None:
+        """delete_team on STOPPED: a subscriber's on_stop lands before the purge."""
+        log: list[str] = []
+        store = _CallOrderStore(log)
+        team = _live_team_stored_as(
+            actor_system, store, TeamStatus.STOPPED, recording=_CallOrderSubscriber(log)
+        )
+
+        team.manager.delete_team(team.runtime.id)
+
+        assert "on_stop" in log
+        assert "delete_team" in log
+        assert log.index("on_stop") < log.index("delete_team")

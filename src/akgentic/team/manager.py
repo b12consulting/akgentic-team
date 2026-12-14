@@ -307,6 +307,9 @@ class TeamManager:
         ``DeleteMode.HARD`` the team's persisted data is purged; under
         ``DeleteMode.SOFT`` the team is retired (status ``DELETED``, record kept).
 
+        A runtime still tracked for a non-RUNNING team is torn down first, with
+        a WARNING, before the purge or retire (or the already-deleted rejection).
+
         Args:
             team_id: The team identifier to delete.
 
@@ -323,6 +326,7 @@ class TeamManager:
             logger.warning("Delete rejected: team %s is currently running", team_id)
             msg = f"Cannot delete team {team_id}: team is currently running. Stop it first."
             raise ValueError(msg)
+        self._teardown_tracked_runtime(team_id, process.status)
         if process.status == TeamStatus.DELETED:
             logger.warning("Delete rejected: team %s is already deleted", team_id)
             msg = f"Team {team_id} is already deleted"
@@ -333,9 +337,6 @@ class TeamManager:
         logger.info("Deleting team %s", team_id)
         self._event_store.delete_team(team_id)
         self._service_registry.deregister_team(self._instance_id, team_id)
-
-        # Cleanup runtime tracking
-        self._runtimes.pop(team_id, None)
 
     def resume_team(self, team_id: uuid.UUID) -> TeamRuntime:
         """Resume a stopped team by restoring from persisted EventStore data.
@@ -468,6 +469,28 @@ class TeamManager:
                 exc_info=True,
             )
 
+    def _teardown_tracked_runtime(self, team_id: uuid.UUID, status: TeamStatus) -> bool:
+        """Tear down a runtime still tracked for a team whose stored status is not RUNNING.
+
+        The stored status and ``_runtimes`` can disagree; trusting the status
+        alone and dropping the runtime would leak its actors and skip
+        ``on_stop``. The runtime is popped first: the pop is the claim, so two
+        concurrent stop/delete calls cannot both tear down the same runtime.
+
+        Returns:
+            ``True`` iff a tracked runtime was torn down.
+        """
+        runtime = self._runtimes.pop(team_id, None)
+        if runtime is None:
+            return False
+        self._teardown_team(team_id, runtime)
+        logger.warning(
+            "Team %s has persisted status %s but a runtime is still tracked — tore it down",
+            team_id,
+            status.value,
+        )
+        return True
+
     def stop_team(self, team_id: uuid.UUID) -> None:
         """Gracefully stop a running team.
 
@@ -475,7 +498,9 @@ class TeamManager:
         subscribers and recursively tears down all child actors), persists
         Process with STOPPED status, and deregisters from ServiceRegistry.
 
-        Idempotent: calling stop on an already-STOPPED team is a no-op.
+        Idempotent on an already-STOPPED team: the store is never re-saved. A
+        runtime still tracked for a STOPPED or DELETED team is torn down first
+        (with a WARNING); for STOPPED it is then deregistered.
 
         Args:
             team_id: The team identifier to stop.
@@ -490,10 +515,14 @@ class TeamManager:
             raise ValueError(msg)
 
         if process.status == TeamStatus.STOPPED:
+            if self._teardown_tracked_runtime(team_id, process.status):
+                self._service_registry.deregister_team(self._instance_id, team_id)
+                return
             logger.info("Team %s is already stopped — no-op", team_id)
             return
 
         if process.status == TeamStatus.DELETED:
+            self._teardown_tracked_runtime(team_id, process.status)
             logger.warning("Stop rejected: team %s no longer exists", team_id)
             msg = f"Team {team_id} no longer exists"
             raise ValueError(msg)
