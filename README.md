@@ -417,12 +417,11 @@ Two fields deserve a note beyond the table:
   - **`hire_member(role)` / `hire_members(roles)`**, which look the card up by
     role, refuse it unless the card carries `can_be_hired`, and spawn it.
 
-  **Dedup and precedence.** The catalog is keyed by role, so two profiles sharing
-  a role collapse to one entry. A role that appears in **both** the member tree
-  and `agent_profiles` resolves to the **`agent_profiles` card** — a profile
-  declares what a newly hired agent of that role *should* be, while a tree card
-  only records what one already-running member was built from. Such a role is
-  therefore hireable, because the profile's card is.
+  **One card per role.** `TeamCard` refuses two different cards for one role
+  across the entry point, the member tree and `agent_profiles`, and the error
+  names the role and both cards. The same card may be listed both as a member
+  and in `agent_profiles`: it is then started with the team and hireable.
+  Several members of one role are declared with `headcount`.
 - **`metadata_type` is a declared field, not a type parameter.** A parameterised
   `TeamCard[X]` is a Pydantic-generated class with no importable dotted path, so
   the `__model__` tag cannot round-trip it — and a `TeamCard` still crosses that

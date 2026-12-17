@@ -20,7 +20,7 @@ from akgentic.core.orchestrator import Orchestrator
 
 from akgentic.team.factory import GRACE_TIMEOUT_SECONDS, TeamFactory
 from akgentic.team.models import TeamCard, TeamCardMember, TeamRuntime, spawned_names
-from akgentic.team.projection import derive_team_projection
+from akgentic.team.projection import derive_team_projection, hash_agent_card
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -546,7 +546,7 @@ class TestBuildRegistersTheWholeRoleCatalog:
     ) -> None:
         """AC3: no duplicate entry, and the surviving one is flagged hireable."""
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker], profiles=[_make_card("worker-profile", "Worker")])
+        tc = _make_team_card(members=[worker], profiles=[_make_card("worker", "Worker")])
 
         runtime = TeamFactory.build(tc, actor_system)
 
@@ -555,28 +555,25 @@ class TestBuildRegistersTheWholeRoleCatalog:
         assert len(workers) == 1
         assert workers[0].can_be_hired is True
 
-    def test_the_profiles_card_reaches_the_catalog_for_a_dual_listed_role(
+    def test_a_dual_listed_role_registers_its_one_card_hireable(
         self, actor_system: ActorSystem
     ) -> None:
-        """AC 16, create path: WHICH card the catalog holds, not how many.
+        """AC 16, create path: the role's one card reaches the catalog, flagged.
 
-        The profile and the tree card for ``Worker`` differ in description and
-        skills, so this fails under tree-wins precedence rather than passing
-        either way — which the count-and-flag spec above cannot do.
+        ``TeamCard`` allows one card per role, so the profile is the tree card
+        itself; the catalog holds that card's content with the profile's flag,
+        and the caller's member card is left untouched.
         """
         worker = _make_member("worker", "Worker")
-        profile = _make_card("worker-profile", "Worker")
-        profile.description = "Hired to work, not the one already working"
-        profile.skills = ["onboarding"]
-        tc = _make_team_card(members=[worker], profiles=[profile])
+        tc = _make_team_card(members=[worker], profiles=[_make_card("worker", "Worker")])
 
         runtime = TeamFactory.build(tc, actor_system)
 
         catalog = runtime.orchestrator_proxy.get_agent_catalog()
         entry = next(c for c in catalog if c.role == "Worker")
-        assert entry.description == profile.description
-        assert entry.skills == profile.skills
-        assert entry.description != worker.card.description
+        assert hash_agent_card(entry) == hash_agent_card(worker.card)
+        assert entry.can_be_hired is True
+        assert worker.card.can_be_hired is False
 
     def test_only_profile_roles_carry_the_hireable_flag(
         self, actor_system: ActorSystem

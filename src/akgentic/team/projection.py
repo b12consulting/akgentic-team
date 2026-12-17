@@ -16,8 +16,6 @@ Implements ADR-26 §Decision 5 (FR3, FR3a, FR4, FR12).
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -25,69 +23,18 @@ from pydantic import Field
 from akgentic.core.agent_card import AgentCard
 from akgentic.core.utils.serializer import SerializableBaseModel
 from akgentic.team.models import (
+    _HIREABLE_FIELD,
     AgentCardRef,
     AgentRef,
     TeamCard,
     TeamCardMember,
     spawned_names,
 )
+from akgentic.team.models import hash_agent_card as hash_agent_card
 from akgentic.team.ports import AgentCardNotFoundError
 
 if TYPE_CHECKING:
     from akgentic.team.ports import EventStore
-
-_HIREABLE_FIELD = "can_be_hired"
-"""The one card field the content hash leaves out: the card's hiring policy.
-
-Named once because three things must agree about it: the hash excludes it, the
-store normalises it away, and ``AgentCardRef`` carries it instead. A test pins
-that it is a declared field of ``AgentCard`` — the exclusion is a ``pop`` that
-tolerates the key's absence, so without that pin a rename in ``akgentic-core``
-would make every guard here vacuously green.
-"""
-
-
-def hash_agent_card(card: AgentCard) -> str:
-    """Return a stable content hash for *card*.
-
-    Two canonicalisation decisions, both load-bearing:
-
-    * **Serialization is whatever** ``SerializableBaseModel`` **produces**, asked
-      for with ``mode="json"``. The mode is belt-and-braces only: the framework's
-      ``@model_serializer`` takes no ``info`` argument, so it never sees the mode
-      and builds the payload itself — every value, including the
-      ``{"__type__": ...}`` marker a ``type`` field becomes, is already a JSON
-      primitive by the time Pydantic sees it. The mode is kept so the digest
-      still lands on primitives if that serializer is ever narrowed; nothing here
-      may *depend* on it.
-    * **Field ordering is sorted by key** (``sort_keys=True``), with the compact
-      separators. Pydantic emits fields in declaration order, so two equal cards
-      built through different code paths would otherwise hash differently the day
-      a field is reordered.
-
-    ``can_be_hired`` is **excluded**. The flag is the card's hiring policy, the
-    only source of hireability (ADR-32), and it travels on the ``AgentCardRef``
-    rather than in the stored bytes: ``TeamCard`` flags a *copy* of each profile
-    card, so the same card reached through ``agent_profiles`` and through the
-    member tree must address one stored blob, or the store would hold two copies
-    of one card that differ in a boolean.
-
-    The key is dropped from the dumped dict rather than passed as
-    ``model_dump(exclude=...)``: ``SerializableBaseModel`` installs a plain
-    ``@model_serializer`` that builds the payload itself and never sees
-    ``exclude``, so the argument is silently ignored on any model in this
-    framework.
-
-    Args:
-        card: The card to hash.
-
-    Returns:
-        The hex SHA-256 digest of the canonical form.
-    """
-    payload = card.model_dump(mode="json")
-    payload.pop(_HIREABLE_FIELD, None)
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def storable_agent_card(card: AgentCard) -> AgentCard:
@@ -214,28 +161,18 @@ def _collect_cards_by_role(team_card: TeamCard) -> dict[str, AgentCard]:
 
     Discovery order is entry point, then the member tree, then ``agent_profiles``
     — ``TeamCard.agent_cards`` already walks the first two in that order — and it
-    fixes each role's POSITION in the result. Within the tree the first card seen
-    for a role wins.
+    fixes each role's POSITION in the result (assignment on an existing key does
+    not move it).
 
-    **An ``agent_profiles`` card overrides a tree card of the same role.** The
-    profiles loop assigns rather than ``setdefault``s, so a role reachable from
-    both yields one entry carrying the PROFILE's card, at the position the tree
-    gave it (assignment on an existing key does not move it). The profile is the
-    author's declaration of what a newly hired agent of this role should be,
-    while the tree's card is what an already-instantiated member was built from;
-    the catalog describes the former. It is also the pre-epic behaviour — the
-    catalog used to hold profiles alone, so a hire of a dual-listed role has
-    always produced the profile's card, and widening what the catalog *describes*
-    was never meant to change what a hire *produces*.
+    ``TeamCard`` guarantees one card per role (ADR-32 §5), so the only thing that
+    can differ between a tree card and a profile card of one role is
+    ``can_be_hired``. The profiles loop assigns, rather than ``setdefault``s, so
+    that the profile's flagged copy is the one kept: that is what keeps a
+    dual-listed role hireable.
 
     Note that ``AgentCard.role`` is a read-only property over ``config.role``,
     which is validated non-empty, while ``TeamCard.agent_cards`` is keyed by
-    ``config.name``. The two keys are not interchangeable — a profile card may
-    freely carry a different ``config.name`` than the tree card it overrides.
-
-    Hireability is not decided here. Each surviving card carries its own
-    ``can_be_hired``, and ``TeamCard`` has already set it on every profile card,
-    so a dual-listed role is hireable because the profile's card wins (ADR-32).
+    ``config.name``. The two keys are not interchangeable.
 
     Args:
         team_card: The card to walk.

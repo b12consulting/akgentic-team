@@ -363,9 +363,9 @@ class TestProcessRejectsDuplicateCardRoles:
     def test_every_derived_projection_still_validates(self) -> None:
         """AC18: the derivation dedups by role, so it can never trip this."""
         tc = make_team_card(
-            member_names=["worker", "scribe"],
-            member_roles=["Worker", "Worker"],
-            profiles=[make_agent_card(name="analyst", role="Worker")],
+            member_names=["worker"],
+            member_roles=["Worker"],
+            profiles=[make_agent_card(name="worker", role="Worker")],
         )
 
         process = make_process(team_card=tc)

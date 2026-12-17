@@ -30,7 +30,7 @@ from akgentic.core.messages.orchestrator import (
 )
 from akgentic.core.orchestrator import EventSubscriber, Orchestrator
 from akgentic.core.utils.serializer import SerializableBaseModel
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from akgentic.team.factory import TeamFactory
 from akgentic.team.metadata import TeamMetadata, derive_metadata_indexes
@@ -44,6 +44,7 @@ from akgentic.team.models import (
     TeamStatus,
     spawned_names,
 )
+from akgentic.team.projection import hash_agent_card
 from akgentic.team.restorer import GRACE_TIMEOUT_SECONDS, TeamRestorer
 from tests.conftest import projection_kwargs, seed_agent_cards
 from tests.services.conftest import InMemoryEventStore
@@ -1230,10 +1231,10 @@ class TestTeamRestorerRollback:
         Story 14.9 AC 4: Given a team with 3 agents that is stopped and resumed,
         when a subscriber is registered during restore, then the subscriber
         receives StartMessage events for all 3 agents during Phase 3 replay.
+        The two workers are one member of ``headcount=2``: a role names one card.
         """
-        worker1 = _make_member("worker1", "Worker")
-        worker2 = _make_member("worker2", "Worker")
-        tc = _make_team_card(members=[worker1, worker2])
+        workers = _make_member("worker", "Worker", headcount=2)
+        tc = _make_team_card(members=[workers])
 
         team_id, process = _populate_stopped_team(event_store, tc)
 
@@ -1247,18 +1248,18 @@ class TestTeamRestorerRollback:
             m for m in recording.messages if isinstance(m, StartMessage)
         ]
 
-        # Should receive StartMessages for orchestrator + lead + worker1 + worker2
+        # Should receive StartMessages for orchestrator + lead + worker_0 + worker_1
         start_names = {
             m.sender.name for m in start_messages if m.sender is not None
         }
         assert "lead" in start_names, (
             f"Missing StartMessage for 'lead'; received: {start_names}"
         )
-        assert "worker1" in start_names, (
-            f"Missing StartMessage for 'worker1'; received: {start_names}"
+        assert "worker_0" in start_names, (
+            f"Missing StartMessage for 'worker_0'; received: {start_names}"
         )
-        assert "worker2" in start_names, (
-            f"Missing StartMessage for 'worker2'; received: {start_names}"
+        assert "worker_1" in start_names, (
+            f"Missing StartMessage for 'worker_1'; received: {start_names}"
         )
 
 
@@ -3235,38 +3236,44 @@ class TestRestoreBuildsTheRuntimeFromTheProjection:
             "Specialist": True,
         }
 
-    def test_the_profiles_card_reaches_the_restored_catalog(
+    def test_a_dual_listed_role_restores_its_one_card_hireable(
         self, actor_system: ActorSystem, event_store: InMemoryEventStore
     ) -> None:
-        """AC 16, resume path: the same precedence the create path applies."""
-        profile = _make_card("alpha-profile", "Alpha")
-        profile.description = "Hired to be Alpha, not the one already being Alpha"
-        profile.skills = ["substitution"]
-        tc = _projection_team_card(message_types=[UserMessage], profiles=[profile])
+        """AC 16, resume path: the role's one card comes back, still hireable."""
+        tc = _projection_team_card(
+            message_types=[UserMessage], profiles=[_make_card("alpha", "Alpha")]
+        )
         _team_id, process = _populate_stopped_team(event_store, tc)
 
         runtime = TeamRestorer(actor_system, event_store).restore(process)
 
         catalog = runtime.orchestrator_proxy.get_agent_catalog()
         entry = next(c for c in catalog if c.role == "Alpha")
-        assert entry.description == profile.description
-        assert entry.skills == profile.skills
+        assert hash_agent_card(entry) == hash_agent_card(_make_card("alpha", "Alpha"))
+        assert entry.can_be_hired is True
 
     def test_a_profile_naming_the_entry_points_role_leaves_send_working(
         self, actor_system: ActorSystem, event_store: InMemoryEventStore
     ) -> None:
-        """AC 18: the trap — the profile's card becomes what _entry_proxy resolves.
+        """AC 18: the profile's card becomes what _entry_proxy resolves.
 
         ``TeamRuntime.model_post_init`` looks the entry point's agent class up in
         the catalog by role, so a profile that names the entry point's role
-        supplies it — including a DIFFERENT ``agent_class`` than the live entry
-        member was spawned with, which is the sharp form of the trap. Measured on
-        BOTH paths rather than special-cased inside the dedup.
+        supplies it. Measured on BOTH paths rather than special-cased inside the
+        dedup.
+
+        The sharp form of the trap — a profile for the entry point's role with a
+        DIFFERENT ``agent_class`` than the live entry member was spawned with —
+        can no longer be built: ``TeamCard`` refuses two cards for one role.
         """
-        entry_profile = _make_card("lead-profile", "Lead", agent_class=_OtherStubAgent)
-        entry_profile.description = "The role a new Lead would be hired into"
-        assert entry_profile.get_agent_class() is not _make_card("lead", "Lead").get_agent_class()
-        tc = _projection_team_card(message_types=[UserMessage], profiles=[entry_profile])
+        with pytest.raises(ValidationError, match="Lead"):
+            _projection_team_card(
+                profiles=[_make_card("lead-profile", "Lead", agent_class=_OtherStubAgent)]
+            )
+
+        tc = _projection_team_card(
+            message_types=[UserMessage], profiles=[_make_card("lead", "Lead")]
+        )
 
         # Create path. The send is RECORDED, not merely called: ``send`` routes
         # through a fire-and-forget proxy that ignores the class it is typed on
@@ -3275,9 +3282,7 @@ class TestRestoreBuildsTheRuntimeFromTheProjection:
         built_recording = RecordingSubscriber()
         built = TeamFactory.build(tc, actor_system, [built_recording])
         built_catalog = built.orchestrator_proxy.get_agent_catalog()
-        assert next(c for c in built_catalog if c.role == "Lead").description == (
-            entry_profile.description
-        )
+        assert next(c for c in built_catalog if c.role == "Lead").can_be_hired is True
         assert set(built.supervisor_addrs) == {"alpha", "beta"}
         built_baseline = len(built_recording.messages)
         built.send("after a create")

@@ -229,7 +229,7 @@ class TestDeriveTeamProjection:
         self,
     ) -> None:
         """AC 11."""
-        tc = _three_level_card(profiles=[_make_card("@AnotherWriter", "Writer")])
+        tc = _three_level_card(profiles=[_make_card("@Writer", "Writer")])
 
         projection = derive_team_projection(tc)
 
@@ -238,43 +238,40 @@ class TestDeriveTeamProjection:
         assert writers[0].can_be_hired is True
         assert len(projection.cards) == len(projection.agent_cards)
 
-    def test_the_profiles_card_is_the_one_that_survives_the_dedup(self) -> None:
-        """AC 15: WHICH card wins, not how many are left.
+    def test_a_dual_listed_role_keeps_the_profiles_flagged_copy(self) -> None:
+        """The profiles loop assigns, so the profile's flagged copy is the one kept.
 
-        The two cards for ``Writer`` differ in ``description`` and ``skills``, so
-        the surviving one is identifiable by content rather than by a count. A
-        spec that only pins ``len(writers) == 1`` and the hireable flag stays
-        green under either precedence — which is exactly how the tree-wins
-        behaviour survived unnoticed.
+        ``TeamCard`` allows one card per role, so the tree card and the profile
+        card of a dual-listed role hash the same and differ only in
+        ``can_be_hired``: the tree's reads ``False``, the profile's validator
+        copy reads ``True``. Which object survives is therefore what keeps the
+        role hireable. Mutation-verified: a ``setdefault`` in the profiles loop
+        of ``_collect_cards_by_role`` turns this red.
         """
-        profile = _make_card("@AnotherWriter", "Writer")
-        profile.description = "Hired to write, not the one already writing"
-        profile.skills = ["ghostwriting"]
+        profile = _make_card("@Writer", "Writer")
         tc = _three_level_card(profiles=[profile])
-
         tree_card = tc.agent_cards["@Writer"]
-        assert tree_card.description != profile.description
-        assert tree_card.skills != profile.skills
+        assert tree_card.can_be_hired is False
 
         projection = derive_team_projection(tc)
 
         survivor = next(c for c in projection.cards if c.role == "Writer")
-        assert survivor.description == profile.description
-        assert survivor.skills == profile.skills
+        assert survivor is tc.agent_profiles[0]
+        assert survivor.can_be_hired is True
 
         ref = next(r for r in projection.agent_cards if r.role == "Writer")
+        assert ref.card_hash == hash_agent_card(tree_card)
         assert ref.card_hash == hash_agent_card(profile)
-        assert ref.card_hash != hash_agent_card(tree_card)
 
-    def test_the_overriding_profile_keeps_the_role_at_its_tree_position(self) -> None:
-        """AC 14: only the card behind the role changes, never its position.
+    def test_a_dual_listed_role_keeps_its_tree_position(self) -> None:
+        """AC 14: the profile's copy replaces the tree's, never its position.
 
         Assignment on an existing dict key does not move it, so ``agent_cards``
         keeps its discovery order — entry point, tree, then profiles-only roles.
         """
         tc = _three_level_card(
             profiles=[
-                _make_card("@AnotherWriter", "Writer"),
+                _make_card("@Writer", "Writer"),
                 _make_card("@Specialist", "Specialist"),
             ]
         )
@@ -283,18 +280,18 @@ class TestDeriveTeamProjection:
 
         assert roles == ["Lead", "Analyst", "Junior", "Writer", "Specialist"]
 
-    def test_two_members_sharing_a_role_give_two_refs_and_one_card(self) -> None:
+    def test_two_instances_of_one_role_give_two_refs_and_one_card(self) -> None:
         """AC 12: both identities are addressable; the card behind them is one."""
         tc = TeamCard(
             name="twin-team",
             description="Two writers",
             entry_point=_make_member("@Lead", "Lead"),
-            members=[_make_member("@WriterA", "Writer"), _make_member("@WriterB", "Writer")],
+            members=[_make_member("@Writer", "Writer", headcount=2)],
         )
 
         projection = derive_team_projection(tc)
 
-        assert [r.name for r in projection.supervisors] == ["@WriterA", "@WriterB"]
+        assert [r.name for r in projection.supervisors] == ["@Writer_0", "@Writer_1"]
         assert [r.role for r in projection.supervisors] == ["Writer", "Writer"]
         assert [c.role for c in projection.agent_cards] == ["Lead", "Writer"]
         assert len(projection.cards) == 2
@@ -349,7 +346,7 @@ class TestDeriveTeamProjection:
             description="Nothing here gets flagged",
             entry_point=_make_member("@Lead", "Lead"),
             members=[TeamCardMember(card=tree_card)],
-            agent_profiles=[profile, _make_card("@AnotherWriter", "Writer")],
+            agent_profiles=[profile, _make_card("@Writer", "Writer")],
         )
         before = tc.model_dump()
 
@@ -442,18 +439,16 @@ class TestTheCardFlagAloneDecidesHireability:
         assert all(ref.can_be_hired is False for ref in projection.agent_cards)
         assert all(card.can_be_hired is False for card in projection.cards)
 
-    def test_a_dual_listed_role_is_hireable_and_the_profile_card_wins(self) -> None:
-        profile = _make_card("@AnotherWriter", "Writer")
-        profile.description = "The profile's Writer"
-        tc = _three_level_card(profiles=[profile])
+    def test_a_dual_listed_role_is_hireable_through_its_one_card(self) -> None:
+        tc = _three_level_card(profiles=[_make_card("@Writer", "Writer")])
         assert tc.agent_cards["@Writer"].can_be_hired is False
 
         projection = derive_team_projection(tc)
 
         assert _writer_ref(projection).can_be_hired is True
         survivor = next(c for c in projection.cards if c.role == "Writer")
-        assert survivor.description == "The profile's Writer"
         assert survivor.can_be_hired is True
+        assert hash_agent_card(survivor) == hash_agent_card(tc.agent_cards["@Writer"])
 
     def test_every_ref_carries_its_surviving_cards_flag(self) -> None:
         flagged = _make_card("@Writer", "Writer").model_copy(update={"can_be_hired": True})

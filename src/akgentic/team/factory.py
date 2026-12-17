@@ -237,15 +237,9 @@ class TeamFactory:
         ``agent_profiles`` card; a member card carries whatever its author gave
         it.
 
-        One precedence consequence, decided in the derivation and merely carried
-        here: a role reachable from BOTH the member tree and ``agent_profiles``
-        dedups to a single entry, and the PROFILE's card is the survivor. The
-        registration this replaces carried only ``agent_profiles``, so for such a
-        role it carried the profile's card too — the precedence is deliberately
-        the pre-epic one. A profile declares what a newly hired agent of that
-        role should be; the tree's card only records what one already-running
-        member was built from, and it would be the wrong thing to hand to
-        whoever asks the catalog what the role is.
+        A role has one card, guaranteed by ``TeamCard``; a role listed both in
+        the member tree and in ``agent_profiles`` registers the profile's
+        hireable copy.
 
         Derived through ``derive_team_projection`` rather than by a second walk
         of the card here: ``TeamManager.create_team`` derives the same

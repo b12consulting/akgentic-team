@@ -6,8 +6,10 @@ import pytest
 from akgentic.core.agent_card import AgentCard
 from akgentic.core.agent_config import BaseConfig
 from akgentic.core.messages import UserMessage
+from pydantic import ValidationError
 
 from akgentic.team.models import TeamCard, TeamCardMember
+from akgentic.team.projection import derive_team_projection
 
 from .conftest import AcmeTeamMetadata, make_agent_card, make_team_card
 
@@ -492,6 +494,141 @@ class TestTeamCardFlagsProfilesHireable:
 
         assert len(tc.agent_profiles) == len(profiles)
         assert all(kept is given for kept, given in zip(tc.agent_profiles, profiles, strict=True))
+
+
+class TestTeamCardHoldsOneCardPerRole:
+    """A role names one card across the entry point, the tree and ``agent_profiles``.
+
+    "Different" is a different ``hash_agent_card``, which leaves out
+    ``can_be_hired``. Conflicts are passed at construction or through
+    ``model_validate``: assignment and ``model_copy`` skip validation.
+    """
+
+    @staticmethod
+    def _assert_refused(error: pytest.ExceptionInfo[ValidationError], *names: str) -> None:
+        """Read the validator's own message, not ``str(error)``, which echoes the input."""
+        message = error.value.errors()[0]["msg"]
+        for name in names:
+            assert f"'{name}'" in message, f"{name!r} missing from: {message}"
+
+    @pytest.mark.parametrize(
+        ("first_hireable", "second_hireable"),
+        [(False, False), (True, False)],
+        ids=["flags-agree", "flags-differ"],
+    )
+    def test_two_members_of_one_role_with_different_cards_are_refused(
+        self, first_hireable: bool, second_hireable: bool
+    ) -> None:
+        first = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": first_hireable}
+        )
+        second = make_agent_card(name="ghost", role="Writer").model_copy(
+            update={"can_be_hired": second_hireable}
+        )
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard(
+                entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+                members=[TeamCardMember(card=first), TeamCardMember(card=second)],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_a_member_and_a_differing_profile_of_one_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(
+                member_names=["writer"],
+                member_roles=["Writer"],
+                profiles=[make_agent_card(name="ghost", role="Writer")],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_two_differing_profiles_of_one_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(
+                profiles=[
+                    make_agent_card(name="writer", role="Writer"),
+                    make_agent_card(name="ghost", role="Writer"),
+                ],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_the_entry_point_and_a_differing_member_of_its_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(member_names=["deputy"], member_roles=["Lead"])
+
+        self._assert_refused(error, "Lead", "lead", "deputy")
+
+    def test_a_grandchild_and_a_differing_top_level_member_are_refused(self) -> None:
+        grandchild = TeamCardMember(card=make_agent_card(name="junior", role="Writer"))
+        writer = TeamCardMember(card=make_agent_card(name="writer", role="Writer"))
+        analyst = TeamCardMember(
+            card=make_agent_card(name="analyst", role="Analyst"),
+            members=[
+                TeamCardMember(
+                    card=make_agent_card(name="editor", role="Editor"),
+                    members=[grandchild],
+                )
+            ],
+        )
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard(
+                entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+                members=[analyst, writer],
+            )
+
+        self._assert_refused(error, "Writer", "junior", "writer")
+
+    def test_model_validate_of_a_dump_carrying_the_conflict_is_refused(self) -> None:
+        """The catalog and CLI YAML path."""
+        tc = make_team_card(
+            member_names=["writer"],
+            member_roles=["Writer"],
+            profiles=[make_agent_card(name="writer", role="Writer")],
+        )
+        dumped = tc.model_dump()
+        dumped["agent_profiles"][0] = make_agent_card(name="ghost", role="Writer").model_dump()
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard.model_validate(dumped)
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    @pytest.mark.parametrize("profile_hireable", [False, True], ids=["built-false", "built-true"])
+    def test_the_same_card_as_member_and_profile_passes_and_is_hireable(
+        self, profile_hireable: bool
+    ) -> None:
+        profile = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": profile_hireable}
+        )
+
+        tc = make_team_card(member_names=["writer"], member_roles=["Writer"], profiles=[profile])
+
+        projection = derive_team_projection(tc)
+        writer_ref = next(ref for ref in projection.agent_cards if ref.role == "Writer")
+        writer_card = next(card for card in projection.cards if card.role == "Writer")
+        assert writer_ref.can_be_hired is True
+        assert writer_card.can_be_hired is True
+
+    def test_headcount_three_on_one_member_passes(self) -> None:
+        tc = TeamCard(
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+            members=[
+                TeamCardMember(card=make_agent_card(name="worker", role="Worker"), headcount=3)
+            ],
+        )
+
+        projection = derive_team_projection(tc)
+
+        assert [ref.name for ref in projection.supervisors] == [
+            "worker_0",
+            "worker_1",
+            "worker_2",
+        ]
+        assert [ref.role for ref in projection.agent_cards] == ["Lead", "Worker"]
 
 
 class _CardWithExtraField(AgentCard):
