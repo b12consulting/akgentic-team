@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from akgentic.team.ports import EventStore
 
 _HIREABLE_FIELD = "can_be_hired"
-"""The one card field that is a team's policy rather than the card's content.
+"""The one card field the content hash leaves out: the card's hiring policy.
 
 Named once because three things must agree about it: the hash excludes it, the
 store normalises it away, and ``AgentCardRef`` carries it instead. A test pins
@@ -65,10 +65,12 @@ def hash_agent_card(card: AgentCard) -> str:
       built through different code paths would otherwise hash differently the day
       a field is reordered.
 
-    ``can_be_hired`` is **excluded**. Hireability is a property of the team that
-    names a role, not of the card's content: the same card reached through
-    ``agent_profiles`` and through the member tree must address one stored blob,
-    or the store would hold two copies of one card that differ in a boolean.
+    ``can_be_hired`` is **excluded**. The flag is the card's hiring policy, the
+    only source of hireability (ADR-32), and it travels on the ``AgentCardRef``
+    rather than in the stored bytes: ``TeamCard`` flags a *copy* of each profile
+    card, so the same card reached through ``agent_profiles`` and through the
+    member tree must address one stored blob, or the store would hold two copies
+    of one card that differ in a boolean.
 
     The key is dropped from the dumped dict rather than passed as
     ``model_dump(exclude=...)``: ``SerializableBaseModel`` installs a plain

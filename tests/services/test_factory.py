@@ -517,10 +517,9 @@ class TestBuildRegistersTheWholeRoleCatalog:
         junior = _make_member("junior", "Junior")
         worker = _make_member("worker", "Worker", members=[junior])
         supervisor = _make_member("supervisor", "Supervisor", members=[worker])
-        return _make_team_card(
-            members=[supervisor],
-            profiles=profiles or [_make_card("analyst", "Analyst"), _make_card("scribe", "Scribe")],
-        )
+        if profiles is None:
+            profiles = [_make_card("analyst", "Analyst"), _make_card("scribe", "Scribe")]
+        return _make_team_card(members=[supervisor], profiles=profiles)
 
     def test_every_reachable_role_gets_exactly_one_entry(
         self, actor_system: ActorSystem

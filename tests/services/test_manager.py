@@ -517,7 +517,7 @@ def _create_and_stop_team(
 
 def _inject_starts_and_stop(
     manager: TeamManager,
-    event_store: InMemoryEventStore,
+    event_store: InMemoryEventStore | YamlEventStore,
     tc: TeamCard,
     runtime: TeamRuntime,
 ) -> uuid.UUID:
@@ -630,10 +630,12 @@ class TestTeamManagerResume:
         assert process is not None
         assert process.status == TeamStatus.RUNNING
 
+    @pytest.mark.parametrize("backend", ["memory", "yaml"])
     def test_a_member_flagged_hireable_stays_hireable_through_a_restart(
         self,
-        manager: TeamManager,
-        event_store: InMemoryEventStore,
+        actor_system: ActorSystem,
+        tmp_path: Path,
+        backend: str,
     ) -> None:
         """A member card's own flag survives create -> stop -> resume.
 
@@ -642,10 +644,17 @@ class TestTeamManagerResume:
         default. The resumed catalog must match the created one: the card flag
         is the only source of hireability.
 
+        Run against the in-memory fake and against ``YamlEventStore``, where the
+        ``Process`` and the cards cross real bytes between stop and resume.
+
         Mutation-verified: deriving the ref's flag from ``agent_profiles``
         membership in ``derive_team_projection`` turns the resumed half red
         (``Worker`` comes back ``False``) while the created half stays green.
         """
+        event_store: InMemoryEventStore | YamlEventStore = (
+            InMemoryEventStore() if backend == "memory" else YamlEventStore(tmp_path)
+        )
+        manager = TeamManager(actor_system=actor_system, event_store=event_store)
         hireable_worker = TeamCardMember(
             card=_make_card("worker", "Worker").model_copy(update={"can_be_hired": True})
         )

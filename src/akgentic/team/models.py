@@ -127,7 +127,8 @@ class TeamCard(SerializableBaseModel):
 
         Only construction and ``model_validate`` run this. ``TeamCard`` does not
         validate assignment, so ``tc.agent_profiles = [...]`` after construction
-        skips it.
+        skips it, and so does ``tc.model_copy(update={"agent_profiles": ...})``:
+        derive a card with new profiles by validating it again.
 
         Returns:
             This instance, with its profile cards flagged.
@@ -607,11 +608,12 @@ class AgentCardRef(SerializableBaseModel):
             ``akgentic.team.projection.hash_agent_card``. It is the key into the
             content-addressed card store that story 31-7 adds; until then it
             resolves against nothing, which is an accepted intermediate state.
-        can_be_hired: Whether an agent may hire this role at runtime. Excluded
-            from ``card_hash`` on purpose: hireability is a property of the team
-            that names the role, not of the card's content, so the same card
-            reached through ``agent_profiles`` and through the member tree
-            addresses one stored blob.
+        can_be_hired: Whether an agent may hire this role at runtime: the
+            ``can_be_hired`` of the card behind the role, recorded at creation
+            because the store normalises the flag off the card bytes (ADR-32).
+            Excluded from ``card_hash`` on purpose, so two cards that differ
+            only in the flag (a tree card and its flagged profile copy)
+            address one stored blob.
     """
 
     role: str = Field(description="Role this card defines; the catalog key")
