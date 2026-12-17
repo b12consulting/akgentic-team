@@ -68,6 +68,11 @@ class TeamCard(SerializableBaseModel):
             round-tripped wherever it is stored (a catalog entry, the CLI's YAML).
             ``Process.metadata_type`` carries the same class for the same reason,
             projected off this field at creation.
+        agent_profiles: Hireable roles that are not started with the team. Each
+            card is set ``can_be_hired=True`` on validation, on a copy. A member
+            card may also carry ``can_be_hired=True``: it is started with the
+            team and can be hired again. The card flag is the only source of
+            hireability (ADR-32).
         welcome_message: Optional static greeting announced on the team's event
             stream when the team is first created. ``None`` disables it.
     """
@@ -98,7 +103,10 @@ class TeamCard(SerializableBaseModel):
     )
     agent_profiles: list[AgentCard] = Field(
         default_factory=list,
-        description="AgentCards available for runtime hiring, not instantiated at startup",
+        description=(
+            "Hireable roles not started with the team; each card is set "
+            "can_be_hired=True on validation"
+        ),
     )
     welcome_message: str | None = Field(
         default=None,
@@ -107,6 +115,28 @@ class TeamCard(SerializableBaseModel):
             "the team is first created. None disables it."
         ),
     )
+
+    @model_validator(mode="after")
+    def flag_profiles_hireable(self) -> TeamCard:
+        """Set ``can_be_hired=True`` on every ``agent_profiles`` card.
+
+        Sets, never rejects (ADR-32 §2). A card that reads ``False`` is replaced
+        by a ``model_copy`` rather than flagged in place: the catalog may hand
+        the same ``AgentCard`` object to several teams. A card already ``True``
+        keeps its identity.
+
+        Only construction and ``model_validate`` run this. ``TeamCard`` does not
+        validate assignment, so ``tc.agent_profiles = [...]`` after construction
+        skips it.
+
+        Returns:
+            This instance, with its profile cards flagged.
+        """
+        self.agent_profiles = [
+            card if card.can_be_hired else card.model_copy(update={"can_be_hired": True})
+            for card in self.agent_profiles
+        ]
+        return self
 
     @property
     def agent_cards(self) -> dict[str, AgentCard]:

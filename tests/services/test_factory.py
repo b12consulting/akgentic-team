@@ -98,6 +98,7 @@ def _make_team_card(
     entry_point: TeamCardMember | None = None,
     members: list[TeamCardMember] | None = None,
     name: str = "test-team",
+    profiles: list[AgentCard] | None = None,
 ) -> TeamCard:
     ep = entry_point or _make_member("lead", "Lead")
     return TeamCard(
@@ -105,6 +106,7 @@ def _make_team_card(
         description="Test team",
         entry_point=ep,
         members=members or [],
+        agent_profiles=profiles or [],
     )
 
 
@@ -221,9 +223,9 @@ class TestTeamFactoryBuild:
 
     def test_declared_profiles_are_in_the_catalog(self, actor_system: ActorSystem) -> None:
         """The roles named in agent_profiles reach the catalog, flagged hireable."""
+        lead = _make_member("lead", "Lead")
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
-        tc.agent_profiles = list(tc.agent_cards.values())
+        tc = _make_team_card(entry_point=lead, members=[worker], profiles=[lead.card, worker.card])
 
         runtime = TeamFactory.build(tc, actor_system)
 
@@ -498,23 +500,27 @@ class TestFactoryRollbackWaitsOnOrchestrator:
 class TestBuildRegistersTheWholeRoleCatalog:
     """AC 1, 3-8 (31-2): the catalog is the team's full roster, not a subset.
 
-    Note what these tests do NOT assert: nothing in the framework reads
-    ``can_be_hired`` yet, so a card carrying it is carried, not enforced. The
-    flag's value is asserted as a value.
+    Each registered card carries its own ``can_be_hired``, the only source of
+    hireability (ADR-32); the hire guard that enforces it lives in
+    ``akgentic-tool``, so here the flag's value is asserted as a value.
     """
 
     @staticmethod
-    def _three_level_card_with_two_profiles() -> TeamCard:
-        """Entry point, a three-level tree, and two roles only in agent_profiles."""
+    def _three_level_card_with_two_profiles(
+        profiles: list[AgentCard] | None = None,
+    ) -> TeamCard:
+        """Entry point, a three-level tree, and two roles only in agent_profiles.
+
+        Pass *profiles* to keep a handle on the caller's own card objects: the
+        ``TeamCard`` validator stores flagged copies of them.
+        """
         junior = _make_member("junior", "Junior")
         worker = _make_member("worker", "Worker", members=[junior])
         supervisor = _make_member("supervisor", "Supervisor", members=[worker])
-        tc = _make_team_card(members=[supervisor])
-        tc.agent_profiles = [
-            _make_card("analyst", "Analyst"),
-            _make_card("scribe", "Scribe"),
-        ]
-        return tc
+        return _make_team_card(
+            members=[supervisor],
+            profiles=profiles or [_make_card("analyst", "Analyst"), _make_card("scribe", "Scribe")],
+        )
 
     def test_every_reachable_role_gets_exactly_one_entry(
         self, actor_system: ActorSystem
@@ -541,8 +547,7 @@ class TestBuildRegistersTheWholeRoleCatalog:
     ) -> None:
         """AC3: no duplicate entry, and the surviving one is flagged hireable."""
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
-        tc.agent_profiles = [_make_card("worker-profile", "Worker")]
+        tc = _make_team_card(members=[worker], profiles=[_make_card("worker-profile", "Worker")])
 
         runtime = TeamFactory.build(tc, actor_system)
 
@@ -561,11 +566,10 @@ class TestBuildRegistersTheWholeRoleCatalog:
         either way — which the count-and-flag spec above cannot do.
         """
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
         profile = _make_card("worker-profile", "Worker")
         profile.description = "Hired to work, not the one already working"
         profile.skills = ["onboarding"]
-        tc.agent_profiles = [profile]
+        tc = _make_team_card(members=[worker], profiles=[profile])
 
         runtime = TeamFactory.build(tc, actor_system)
 
@@ -618,24 +622,27 @@ class TestBuildRegistersTheWholeRoleCatalog:
         assert runtime.orchestrator_proxy.get_agent_catalog() == derive_team_projection(tc).cards
 
     def test_the_callers_cards_are_never_flagged(self, actor_system: ActorSystem) -> None:
-        """AC7: every card reachable from the INPUT card still reads False."""
-        tc = self._three_level_card_with_two_profiles()
+        """AC7: every card object the caller handed in still reads False.
+
+        The profile cards are pinned as the objects passed to the constructor,
+        not ``tc.agent_profiles[i]``, which are the validator's flagged copies.
+        """
+        profiles = [_make_card("analyst", "Analyst"), _make_card("scribe", "Scribe")]
+        tc = self._three_level_card_with_two_profiles(profiles)
 
         TeamFactory.build(tc, actor_system)
 
-        reachable = [
-            tc.entry_point.card,
-            *tc.agent_cards.values(),
-            *tc.agent_profiles,
-        ]
+        reachable = [tc.entry_point.card, *tc.agent_cards.values(), *profiles]
         assert [c.can_be_hired for c in reachable] == [False] * len(reachable)
 
     def test_a_hireable_catalog_entry_is_a_copy_not_the_callers_object(
         self, actor_system: ActorSystem
     ) -> None:
         """AC8: the flag is applied to a model_copy, never written back."""
-        tc = self._three_level_card_with_two_profiles()
-        analyst_input = tc.agent_profiles[0]
+        analyst_input = _make_card("analyst", "Analyst")
+        tc = self._three_level_card_with_two_profiles(
+            [analyst_input, _make_card("scribe", "Scribe")]
+        )
 
         runtime = TeamFactory.build(tc, actor_system)
 

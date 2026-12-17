@@ -377,3 +377,66 @@ class TestTeamCardSerialization:
         restored = TeamCard.model_validate(dumped)
         assert len(restored.message_types) == 1
         assert restored.message_types[0] is UserMessage
+
+
+class TestTeamCardFlagsProfilesHireable:
+    """Every ``agent_profiles`` card is set hireable on validation, on a copy."""
+
+    def test_a_profile_built_not_hireable_comes_out_hireable(self) -> None:
+        profile = make_agent_card(name="analyst", role="Analyst")
+        assert profile.can_be_hired is False
+
+        tc = make_team_card(profiles=[profile])
+
+        assert tc.agent_profiles[0].can_be_hired is True
+
+    def test_the_callers_card_is_untouched_and_the_entry_is_a_copy(self) -> None:
+        """The catalog may hand one ``AgentCard`` object to several teams."""
+        profile = make_agent_card(name="analyst", role="Analyst")
+
+        tc = make_team_card(profiles=[profile])
+
+        assert profile.can_be_hired is False
+        assert tc.agent_profiles[0] is not profile
+
+    def test_a_profile_already_hireable_keeps_its_identity(self) -> None:
+        profile = make_agent_card(name="analyst", role="Analyst").model_copy(
+            update={"can_be_hired": True}
+        )
+
+        tc = make_team_card(profiles=[profile])
+
+        assert tc.agent_profiles[0] is profile
+
+    def test_every_profile_is_flagged_and_the_order_is_kept(self) -> None:
+        profiles = [
+            make_agent_card(name="analyst", role="Analyst"),
+            make_agent_card(name="scribe", role="Scribe").model_copy(update={"can_be_hired": True}),
+        ]
+
+        tc = make_team_card(profiles=profiles)
+
+        assert [(c.role, c.can_be_hired) for c in tc.agent_profiles] == [
+            ("Analyst", True),
+            ("Scribe", True),
+        ]
+
+    def test_model_validate_from_a_dump_flags_the_profiles(self) -> None:
+        """The catalog and CLI YAML path: a dump validated back reads ``True``."""
+        tc = make_team_card(profiles=[make_agent_card(name="analyst", role="Analyst")])
+        dumped = tc.model_dump()
+        dumped["agent_profiles"][0]["can_be_hired"] = False
+
+        restored = TeamCard.model_validate(dumped)
+
+        assert restored.agent_profiles[0].can_be_hired is True
+
+    def test_member_cards_are_not_flagged(self) -> None:
+        """Only ``agent_profiles`` is set; a member card keeps its own flag."""
+        tc = make_team_card(
+            member_names=["worker"],
+            member_roles=["Worker"],
+            profiles=[make_agent_card(name="analyst", role="Analyst")],
+        )
+
+        assert all(c.can_be_hired is False for c in tc.agent_cards.values())

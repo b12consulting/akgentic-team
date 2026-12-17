@@ -135,6 +135,7 @@ def _make_team_card(
     entry_point: TeamCardMember | None = None,
     members: list[TeamCardMember] | None = None,
     name: str = "test-team",
+    profiles: list[AgentCard] | None = None,
 ) -> TeamCard:
     ep = entry_point or _make_member("lead", "Lead")
     return TeamCard(
@@ -142,6 +143,7 @@ def _make_team_card(
         description="Test team",
         entry_point=ep,
         members=members or [],
+        agent_profiles=profiles or [],
     )
 
 
@@ -893,10 +895,10 @@ class TestTeamRestorerRestore:
         event_store: InMemoryEventStore,
     ) -> None:
         """Every role a profile names comes back marked hireable."""
+        lead = _make_member("lead", "Lead")
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
         # Explicitly register profiles for hiring
-        tc.agent_profiles = list(tc.agent_cards.values())
+        tc = _make_team_card(entry_point=lead, members=[worker], profiles=[lead.card, worker.card])
 
         team_id, process = _populate_stopped_team(event_store, tc)
 
@@ -940,8 +942,7 @@ class TestTeamRestorerRestore:
     ) -> None:
         """The whole directory is registered; only some of it is hireable."""
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
-        tc.agent_profiles = [_make_card("specialist", "Specialist")]
+        tc = _make_team_card(members=[worker], profiles=[_make_card("specialist", "Specialist")])
 
         team_id, process = _populate_stopped_team(event_store, tc)
 
@@ -3062,9 +3063,9 @@ def _sent_recipients(
 class TestRestoreBuildsTheRuntimeFromTheProjection:
     """FR6: ``_build_team_runtime`` reads the ``Process``, never a ``TeamCard``.
 
-    These tests assert what the restored runtime DOES. Nothing here claims that
-    hireability is enforced anywhere: ``can_be_hired`` is asserted as a value
-    the catalog carries, which is all it is.
+    These tests assert what the restored runtime DOES. ``can_be_hired`` is
+    asserted as the value the catalog carries; the hire guard that enforces it
+    lives in ``akgentic-tool``.
     """
 
     def test_the_entry_point_and_every_supervisor_come_off_the_projection(
@@ -3208,7 +3209,7 @@ class TestRestoreBuildsTheRuntimeFromTheProjection:
         StartMessage behind. Its card was never projected as a member, so the
         catalog entry for ``Specialist`` is the profile's, which is precisely
         where the hired card came from. ``can_be_hired`` is asserted as the
-        value the catalog carries; nothing reads it.
+        value the catalog carries.
         """
         tc = _projection_team_card(
             message_types=[UserMessage],

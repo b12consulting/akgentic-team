@@ -230,18 +230,12 @@ class TeamFactory:
         colleague's description and skills if the colleague is in the catalog,
         and ``TeamRuntime`` now resolves its entry-point agent class here too.
 
-        It is NOT hireability-neutral today, and that is worth stating plainly
-        rather than assuming. Each registered card carries the ``can_be_hired``
-        value ``derive_team_projection`` gave it, but NOTHING in the framework
-        reads that flag: the hire path takes any catalog card whose role matches
-        (`akgentic-tool`, ``team/team.py``) and ``get_available_roles()``
-        advertises every registered role back to the model. So until a hire
-        guard exists, a team's already-live members are hirable by role and the
-        model can spawn duplicates of them — exactly what the narrow
-        registration this replaces was avoiding. The guard belongs to
-        `akgentic-tool` (issue #321); Golden Rule 4 bars fixing it here.
-        ``TeamRestorer._rebuild_agents`` carries the same note for the restore
-        path, where the widening landed first.
+        Each registered card carries its own ``can_be_hired``, and that flag is
+        the only source of hireability (ADR-32): the `akgentic-tool` hire guard
+        reads it, so registering the whole roster does not make a live member
+        hireable unless its card says so. ``TeamCard`` sets the flag on every
+        ``agent_profiles`` card; a member card carries whatever its author gave
+        it.
 
         One precedence consequence, decided in the derivation and merely carried
         here: a role reachable from BOTH the member tree and ``agent_profiles``

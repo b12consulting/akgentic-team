@@ -63,6 +63,7 @@ def make_team_card(
     member_roles: list[str] | None = None,
     message_types: list[type] | None = None,
     agent_class: str | type = "tests.fixtures.MockAgent",
+    profiles: list[AgentCard] | None = None,
 ) -> TeamCard:
     """Create a minimal TeamCard for testing.
 
@@ -75,6 +76,8 @@ def make_team_card(
         member_roles: Roles for additional members.
         message_types: Message classes the team handles.
         agent_class: Agent class or FQCN string for all members.
+        profiles: ``agent_profiles`` cards, passed at construction so the
+            ``TeamCard`` validator flags them hireable.
 
     Returns:
         A TeamCard with the specified structure.
@@ -98,6 +101,7 @@ def make_team_card(
         entry_point=entry_point,
         members=members,
         message_types=message_types or [],
+        agent_profiles=profiles or [],
     )
 
 

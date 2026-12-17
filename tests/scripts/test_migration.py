@@ -5,8 +5,8 @@ directly, against ``InMemoryEventStore`` or a ``tmp_path`` YAML store. The
 per-script specs (argument parsing, configuration, exit codes) live beside this
 module, one file per backend.
 
-Nothing in this module claims that ``can_be_hired`` is enforced anywhere. It is
-a value the projection carries and the store normalises away; no guard reads it.
+``can_be_hired`` is asserted here as a value the projection carries and the
+store normalises away; the hire guard that enforces it lives in ``akgentic-tool``.
 """
 
 from __future__ import annotations

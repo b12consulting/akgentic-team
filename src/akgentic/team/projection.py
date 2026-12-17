@@ -105,7 +105,7 @@ def storable_agent_card(card: AgentCard) -> AgentCard:
     a card that loses the field raises here instead of normalising nothing.
 
     The caller's card is untouched — the flag is applied to a ``model_copy``,
-    the same discipline ``derive_team_projection`` follows in the other
+    the same discipline ``TeamCard``'s profile validator follows in the other
     direction.
 
     Args:
@@ -207,8 +207,8 @@ class TeamProjection(SerializableBaseModel):
     )
 
 
-def _collect_cards_by_role(team_card: TeamCard) -> tuple[dict[str, AgentCard], set[str]]:
-    """Collect one card per role, plus the set of roles that may be hired.
+def _collect_cards_by_role(team_card: TeamCard) -> dict[str, AgentCard]:
+    """Collect one card per role.
 
     Discovery order is entry point, then the member tree, then ``agent_profiles``
     — ``TeamCard.agent_cards`` already walks the first two in that order — and it
@@ -231,22 +231,24 @@ def _collect_cards_by_role(team_card: TeamCard) -> tuple[dict[str, AgentCard], s
     ``config.name``. The two keys are not interchangeable — a profile card may
     freely carry a different ``config.name`` than the tree card it overrides.
 
+    Hireability is not decided here. Each surviving card carries its own
+    ``can_be_hired``, and ``TeamCard`` has already set it on every profile card,
+    so a dual-listed role is hireable because the profile's card wins (ADR-32).
+
     Args:
         team_card: The card to walk.
 
     Returns:
-        A ``(role -> card, hireable roles)`` pair, the mapping in discovery order.
+        The ``role -> card`` mapping, in discovery order.
     """
     by_role: dict[str, AgentCard] = {}
     for card in team_card.agent_cards.values():
         by_role.setdefault(card.role, card)
 
-    hireable: set[str] = set()
     for card in team_card.agent_profiles:
-        hireable.add(card.role)
         by_role[card.role] = card
 
-    return by_role, hireable
+    return by_role
 
 
 def _member_refs(member: TeamCardMember) -> list[AgentRef]:
@@ -257,9 +259,15 @@ def _member_refs(member: TeamCardMember) -> list[AgentRef]:
 def derive_team_projection(team_card: TeamCard) -> TeamProjection:
     """Derive the structural projection of *team_card* — the ONLY place it happens.
 
-    The caller's ``TeamCard`` and every ``AgentCard`` reachable from it are left
-    untouched: the hireable flag is applied to a ``model_copy`` and never written
-    back, so a card handed in still reads ``can_be_hired=False`` afterwards.
+    Each ``AgentCardRef.can_be_hired`` is the ``can_be_hired`` of the card that
+    survives role dedup, and that card goes into ``TeamProjection.cards`` as it
+    is. The card flag is the only source of hireability (ADR-32 §1, §3): a
+    member card flagged ``True`` stays hireable, and every ``agent_profiles``
+    card already reads ``True`` because ``TeamCard`` set it on validation.
+    Membership of ``agent_profiles`` is not consulted.
+
+    Nothing is written back: the caller's ``TeamCard`` and every ``AgentCard``
+    reachable from it come out as they went in.
 
     Args:
         team_card: The declarative definition to project.
@@ -268,20 +276,17 @@ def derive_team_projection(team_card: TeamCard) -> TeamProjection:
         A ``TeamProjection`` carrying the seven ``Process`` fields and the
         deduplicated cards the refs point at.
     """
-    by_role, hireable = _collect_cards_by_role(team_card)
+    by_role = _collect_cards_by_role(team_card)
 
     cards: list[AgentCard] = []
     refs: list[AgentCardRef] = []
     for role, card in by_role.items():
-        can_be_hired = role in hireable
-        # Copy rather than mutate: the caller's card is not ours to flag.
-        resolved = card.model_copy(update={"can_be_hired": True}) if can_be_hired else card
-        cards.append(resolved)
+        cards.append(card)
         refs.append(
             AgentCardRef(
                 role=role,
-                card_hash=hash_agent_card(resolved),
-                can_be_hired=can_be_hired,
+                card_hash=hash_agent_card(card),
+                can_be_hired=card.can_be_hired,
             )
         )
 
