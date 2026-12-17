@@ -383,7 +383,7 @@ a `TeamCard`. Only what is *stored* changed.
 | `members` | `list[TeamCardMember]` | `[]` | The team proper, as a tree. Its **first layer** are the supervisors — the agents the entry point actually delivers to. |
 | `message_types` | `list[type]` | `[]` | The message classes the team speaks. **The first is the team default**: it is what a plain `str` handed to `send()` gets wrapped in. See [Messages](#messages). |
 | `metadata_type` | `type[SerializableBaseModel] \| None` | `None` | The model class this team's business metadata must validate against, typically a `TeamMetadata` subclass. See [Team Metadata](#team-metadata). |
-| `agent_profiles` | `list[AgentCard]` | `[]` | The roles this team **declares hireable**: cards that are registered but **not** spawned. They are marked `can_be_hired=True` in the role catalog. The catalog itself is wider than this list — see the note below. |
+| `agent_profiles` | `list[AgentCard]` | `[]` | The **hireable roles not started with the team**: cards that are registered but **not** spawned. Each is set `can_be_hired=True` when the `TeamCard` is validated (on a copy — the card you passed in is untouched). The catalog itself is wider than this list — see the note below. |
 | `welcome_message` | `str \| None` | `None` | Static greeting published on the team's event stream when the team is first created (not on resume). `None` disables it. |
 
 Two properties are derived from the tree rather than declared:
@@ -395,13 +395,17 @@ Two properties are derived from the tree rather than declared:
 
 Two fields deserve a note beyond the table:
 
-- **`agent_profiles` declares hireable roles; the role catalog is the whole
-  roster.** The factory registers one card per **role** reachable from the card —
-  the entry point, every member of the tree at every depth, *and*
-  `agent_profiles` — through `Orchestrator.register_agent_profiles()` at create
-  *and* at restore. Registering the whole roster is what lets one agent read a
-  colleague's `description` and `skills` at all. `agent_profiles` is the subset
-  carried into the catalog with `can_be_hired=True`.
+- **The card flag decides hireability; the role catalog is the whole roster.**
+  The factory registers one card per **role** reachable from the card — the entry
+  point, every member of the tree at every depth, *and* `agent_profiles` —
+  through `Orchestrator.register_agent_profiles()` at create *and* at restore.
+  Registering the whole roster is what lets one agent read a colleague's
+  `description` and `skills` at all. Each registered card carries its own
+  `can_be_hired`, and that flag is the **only** source of hireability:
+  `agent_profiles` cards are set `True` on validation, and a member card carrying
+  `can_be_hired: true` is started with the team **and** can also be hired. A
+  member card left at the default `False` cannot be hired. The flag survives a
+  stop and resume: the `Process` records it on each `AgentCardRef`.
 
   Two things read the catalog back:
 
@@ -411,24 +415,13 @@ Two fields deserve a note beyond the table:
     why `description` and `skills` on those cards are prompt copy, not
     decoration.
   - **`hire_member(role)` / `hire_members(roles)`**, which look the card up by
-    role and spawn it.
+    role, refuse it unless the card carries `can_be_hired`, and spawn it.
 
-  **What `can_be_hired` does today, stated plainly.** The flag records which
-  roles a team declares hireable, and it is written onto every `AgentCardRef` on
-  the `Process`. The guard that would refuse a hire of a non-hireable role lives
-  in `akgentic-tool` and **has not shipped**
-  (`b12consulting/akgentic-tool#321`): no code in the framework reads the flag,
-  the hire path takes any catalog card whose role matches, and
-  `get_available_roles()` advertises every registered role back to the model. So
-  today every registered role can be hired, live members included — which means
-  an agent can spawn a duplicate of a colleague it can already talk to. That is a
-  known consequence of the widened catalog, not a property of the flag.
-
-  **Dedup and precedence.** The catalog is keyed by role, so two profiles sharing
-  a role collapse to one entry. A role that appears in **both** the member tree
-  and `agent_profiles` resolves to the **`agent_profiles` card** — a profile
-  declares what a newly hired agent of that role *should* be, while a tree card
-  only records what one already-running member was built from.
+  **One card per role.** `TeamCard` refuses two different cards for one role
+  across the entry point, the member tree and `agent_profiles`, and the error
+  names the role and both cards. The same card may be listed both as a member
+  and in `agent_profiles`: it is then started with the team and hireable.
+  Several members of one role are declared with `headcount`.
 - **`metadata_type` is a declared field, not a type parameter.** A parameterised
   `TeamCard[X]` is a Pydantic-generated class with no importable dotted path, so
   the `__model__` tag cannot round-trip it — and a `TeamCard` still crosses that

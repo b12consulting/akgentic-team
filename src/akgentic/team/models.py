@@ -1,15 +1,19 @@
 """Domain models for team lifecycle management.
 
 TeamCard, TeamCardMember, TeamRuntime, TeamStatus, DescriptionOrigin, DeleteMode,
-AgentRef, AgentCardRef, AgentCardEntry, Process, PersistedEvent, AgentStateSnapshot.
+AgentRef, AgentCardRef, AgentCardEntry, Process, PersistedEvent, AgentStateSnapshot,
+and ``hash_agent_card``, the canonical content hash of an ``AgentCard``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from enum import StrEnum
+from itertools import chain
 from typing import Any, cast
 
 from pydantic import Field, PrivateAttr, model_validator
@@ -25,6 +29,59 @@ from akgentic.core.orchestrator import Orchestrator
 from akgentic.core.user_proxy import UserProxy
 from akgentic.core.utils import hydrate_addresses
 from akgentic.core.utils.serializer import SerializableBaseModel
+
+_HIREABLE_FIELD = "can_be_hired"
+"""The one card field the content hash leaves out: the card's hiring policy.
+
+Named once because three things must agree about it: the hash excludes it, the
+store normalises it away, and ``AgentCardRef`` carries it instead. A test pins
+that it is a declared field of ``AgentCard`` — the exclusion is a ``pop`` that
+tolerates the key's absence, so without that pin a rename in ``akgentic-core``
+would make every guard here vacuously green.
+"""
+
+
+def hash_agent_card(card: AgentCard) -> str:
+    """Return a stable content hash for *card*.
+
+    Two canonicalisation decisions, both load-bearing:
+
+    * **Serialization is whatever** ``SerializableBaseModel`` **produces**, asked
+      for with ``mode="json"``. The mode is belt-and-braces only: the framework's
+      ``@model_serializer`` takes no ``info`` argument, so it never sees the mode
+      and builds the payload itself — every value, including the
+      ``{"__type__": ...}`` marker a ``type`` field becomes, is already a JSON
+      primitive by the time Pydantic sees it. The mode is kept so the digest
+      still lands on primitives if that serializer is ever narrowed; nothing here
+      may *depend* on it.
+    * **Field ordering is sorted by key** (``sort_keys=True``), with the compact
+      separators. Pydantic emits fields in declaration order, so two equal cards
+      built through different code paths would otherwise hash differently the day
+      a field is reordered.
+
+    ``can_be_hired`` is **excluded**. The flag is the card's hiring policy, the
+    only source of hireability (ADR-32), and it travels on the ``AgentCardRef``
+    rather than in the stored bytes: ``TeamCard`` flags a *copy* of each profile
+    card, so the same card reached through ``agent_profiles`` and through the
+    member tree must address one stored blob, or the store would hold two copies
+    of one card that differ in a boolean.
+
+    The key is dropped from the dumped dict rather than passed as
+    ``model_dump(exclude=...)``: ``SerializableBaseModel`` installs a plain
+    ``@model_serializer`` that builds the payload itself and never sees
+    ``exclude``, so the argument is silently ignored on any model in this
+    framework.
+
+    Args:
+        card: The card to hash.
+
+    Returns:
+        The hex SHA-256 digest of the canonical form.
+    """
+    payload = card.model_dump(mode="json")
+    payload.pop(_HIREABLE_FIELD, None)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class TeamCardMember(SerializableBaseModel):
@@ -54,6 +111,10 @@ class TeamCard(SerializableBaseModel):
     is the agent that receives external messages. Members form a tree that can
     be walked to discover all agent cards and supervisory relationships.
 
+    A role names exactly one card across the entry point, the member tree and
+    ``agent_profiles``; several members of one role are declared with
+    ``headcount`` (:meth:`reject_two_cards_for_one_role`).
+
     Attributes:
         name: Unique name identifying this team definition.
         description: Human-readable summary of what the team does.
@@ -68,6 +129,11 @@ class TeamCard(SerializableBaseModel):
             round-tripped wherever it is stored (a catalog entry, the CLI's YAML).
             ``Process.metadata_type`` carries the same class for the same reason,
             projected off this field at creation.
+        agent_profiles: Hireable roles that are not started with the team. Each
+            card is set ``can_be_hired=True`` on validation, on a copy. A member
+            card may also carry ``can_be_hired=True``: it is started with the
+            team and can be hired again. The card flag is the only source of
+            hireability (ADR-32).
         welcome_message: Optional static greeting announced on the team's event
             stream when the team is first created. ``None`` disables it.
     """
@@ -98,7 +164,10 @@ class TeamCard(SerializableBaseModel):
     )
     agent_profiles: list[AgentCard] = Field(
         default_factory=list,
-        description="AgentCards available for runtime hiring, not instantiated at startup",
+        description=(
+            "Hireable roles not started with the team; each card is set "
+            "can_be_hired=True on validation"
+        ),
     )
     welcome_message: str | None = Field(
         default=None,
@@ -107,6 +176,73 @@ class TeamCard(SerializableBaseModel):
             "the team is first created. None disables it."
         ),
     )
+
+    @model_validator(mode="after")
+    def flag_profiles_hireable(self) -> TeamCard:
+        """Set ``can_be_hired=True`` on every ``agent_profiles`` card.
+
+        Sets, never rejects (ADR-32 §2). A card that reads ``False`` is replaced
+        by a ``model_copy`` rather than flagged in place: the catalog may hand
+        the same ``AgentCard`` object to several teams. A card already ``True``
+        keeps its identity.
+
+        Only construction and ``model_validate`` run this. ``TeamCard`` does not
+        validate assignment, so ``tc.agent_profiles = [...]`` after construction
+        skips it, and so does ``tc.model_copy(update={"agent_profiles": ...})``:
+        derive a card with new profiles by validating it again.
+
+        Writes ``agent_profiles`` only when a card needs flagging: an assignment
+        marks the field as set even when it changes nothing.
+
+        Returns:
+            This instance, with its profile cards flagged.
+        """
+        if all(card.can_be_hired for card in self.agent_profiles):
+            return self
+        self.agent_profiles = [
+            card if card.can_be_hired else card.model_copy(update={_HIREABLE_FIELD: True})
+            for card in self.agent_profiles
+        ]
+        return self
+
+    @model_validator(mode="after")
+    def reject_two_cards_for_one_role(self) -> TeamCard:
+        """Refuse two different cards for one role (ADR-32 §5).
+
+        A role names exactly one card across the entry point, the whole member
+        tree and ``agent_profiles``. Two cards of one role are "different" when
+        their ``hash_agent_card`` digests differ. That hash leaves out
+        ``can_be_hired``, so the same card listed as a member and in
+        ``agent_profiles`` passes, and the order of this validator against
+        :meth:`flag_profiles_hireable` does not matter: a flagged profile copy
+        hashes the same as its unflagged original. Several members of one role
+        are declared with ``headcount``. No winner is picked.
+
+        Only reads. The duplicate ``config.name`` check stays lazy, on
+        :attr:`agent_cards`, and is not run here.
+
+        The same bypasses as :meth:`flag_profiles_hireable`: assignment and
+        ``model_copy(update=...)`` skip it.
+
+        Returns:
+            This instance, unchanged.
+
+        Raises:
+            ValueError: If two cards of one role differ, naming the role and the
+                ``config.name`` of both cards.
+        """
+        first: dict[str, tuple[AgentCard, str]] = {}
+        for card in chain(self._member_tree_cards(), self.agent_profiles):
+            digest = hash_agent_card(card)
+            kept, kept_digest = first.setdefault(card.role, (card, digest))
+            if kept_digest != digest:
+                msg = (
+                    f"Role '{card.role}' has two different agent cards, "
+                    f"'{kept.config.name}' and '{card.config.name}'. A role names one "
+                    f"card; declare several members of one role with headcount."
+                )
+                raise ValueError(msg)
+        return self
 
     @property
     def agent_cards(self) -> dict[str, AgentCard]:
@@ -117,11 +253,20 @@ class TeamCard(SerializableBaseModel):
 
         Returns:
             Dictionary mapping config name to AgentCard for every member.
+
+        Raises:
+            ValueError: If a duplicate config name is detected in the tree.
         """
         result: dict[str, AgentCard] = {}
-        self._collect_cards(self.entry_point, result)
-        for member in self.members:
-            self._collect_cards(member, result)
+        for card in self._member_tree_cards():
+            name = card.config.name
+            if name in result:
+                msg = (
+                    f"Duplicate config name '{name}' in team member tree. "
+                    f"Each AgentCard must have a unique config.name."
+                )
+                raise ValueError(msg)
+            result[name] = card
         return result
 
     @property
@@ -150,30 +295,22 @@ class TeamCard(SerializableBaseModel):
         """
         return [m.card for m in self.members]
 
+    def _member_tree_cards(self) -> Iterator[AgentCard]:
+        """Yield every card of the entry point, then of each top-level member subtree."""
+        yield from self._tree_cards(self.entry_point)
+        for member in self.members:
+            yield from self._tree_cards(member)
+
     @staticmethod
-    def _collect_cards(
-        member: TeamCardMember,
-        result: dict[str, AgentCard],
-    ) -> None:
-        """Recursively collect AgentCards from a member subtree.
+    def _tree_cards(member: TeamCardMember) -> Iterator[AgentCard]:
+        """Yield every card of a member subtree in pre-order (node, then children).
 
         Args:
             member: The member node to start from.
-            result: Accumulator dict to populate with discovered cards.
-
-        Raises:
-            ValueError: If a duplicate config name is detected in the tree.
         """
-        name = member.card.config.name
-        if name in result:
-            msg = (
-                f"Duplicate config name '{name}' in team member tree. "
-                f"Each AgentCard must have a unique config.name."
-            )
-            raise ValueError(msg)
-        result[name] = member.card
+        yield member.card
         for child in member.members:
-            TeamCard._collect_cards(child, result)
+            yield from TeamCard._tree_cards(child)
 
 
 def spawned_names(member: TeamCardMember) -> list[str]:
@@ -574,14 +711,15 @@ class AgentCardRef(SerializableBaseModel):
         role: The role this card defines — the key ``AgentRef.role`` resolves
             against, and the key of the role catalog.
         card_hash: Content hash of the card, produced by
-            ``akgentic.team.projection.hash_agent_card``. It is the key into the
+            ``akgentic.team.models.hash_agent_card``. It is the key into the
             content-addressed card store that story 31-7 adds; until then it
             resolves against nothing, which is an accepted intermediate state.
-        can_be_hired: Whether an agent may hire this role at runtime. Excluded
-            from ``card_hash`` on purpose: hireability is a property of the team
-            that names the role, not of the card's content, so the same card
-            reached through ``agent_profiles`` and through the member tree
-            addresses one stored blob.
+        can_be_hired: Whether an agent may hire this role at runtime: the
+            ``can_be_hired`` of the card behind the role, recorded at creation
+            because the store normalises the flag off the card bytes (ADR-32).
+            Excluded from ``card_hash`` on purpose, so two cards that differ
+            only in the flag (a tree card and its flagged profile copy)
+            address one stored blob.
     """
 
     role: str = Field(description="Role this card defines; the catalog key")
@@ -602,7 +740,7 @@ class AgentCardEntry(SerializableBaseModel):
 
     Attributes:
         card_hash: Content hash of the stored card — the key the blob is filed
-            under, produced by ``akgentic.team.projection.hash_agent_card``.
+            under, produced by ``akgentic.team.models.hash_agent_card``.
         first_seen_at: When the store first saw this blob, tz-aware UTC, or
             ``None`` when it does not know. The stamp is written on insert and
             never on a re-save, so a blob shared by an active fleet does not

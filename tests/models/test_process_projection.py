@@ -127,8 +127,8 @@ class TestProcessProjectionFields:
         tc = make_team_card(
             member_names=["@Worker"],
             member_roles=["Worker"],
+            profiles=[make_agent_card(name="@Helper", role="Helper")],
         )
-        tc.agent_profiles = [make_agent_card(name="@Helper", role="Helper")]
         process = make_process(team_card=tc)
         restored = Process.model_validate(process.model_dump())
 
@@ -147,8 +147,11 @@ class TestProcessCarriesNoTeamCard:
 
     def test_the_dump_has_no_team_card_key_and_the_projection_survives(self) -> None:
         """AC 10: a full round-trip, with the nested card absent from the bytes."""
-        tc = make_team_card(member_names=["@Worker"], member_roles=["Worker"])
-        tc.agent_profiles = [make_agent_card(name="@Helper", role="Helper")]
+        tc = make_team_card(
+            member_names=["@Worker"],
+            member_roles=["Worker"],
+            profiles=[make_agent_card(name="@Helper", role="Helper")],
+        )
         process = make_process(team_card=tc)
 
         data = process.model_dump()
@@ -360,10 +363,10 @@ class TestProcessRejectsDuplicateCardRoles:
     def test_every_derived_projection_still_validates(self) -> None:
         """AC18: the derivation dedups by role, so it can never trip this."""
         tc = make_team_card(
-            member_names=["worker", "scribe"],
-            member_roles=["Worker", "Worker"],
+            member_names=["worker"],
+            member_roles=["Worker"],
+            profiles=[make_agent_card(name="worker", role="Worker")],
         )
-        tc.agent_profiles = [make_agent_card(name="analyst", role="Worker")]
 
         process = make_process(team_card=tc)
 

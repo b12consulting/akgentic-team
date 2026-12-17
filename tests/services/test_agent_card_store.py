@@ -459,7 +459,7 @@ class TestStorableAgentCard:
         break the registration, which is why it happens on the store's side of
         the boundary and not in the derivation.
         """
-        tc = _make_team_card(profiles=[_make_card("@AnotherWorker", "Worker")])
+        tc = _make_team_card(profiles=[_make_card("@Worker", "Worker")])
         projection = derive_team_projection(tc)
 
         flags = {c.role: c.can_be_hired for c in projection.cards}

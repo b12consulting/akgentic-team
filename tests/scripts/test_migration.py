@@ -5,8 +5,8 @@ directly, against ``InMemoryEventStore`` or a ``tmp_path`` YAML store. The
 per-script specs (argument parsing, configuration, exit codes) live beside this
 module, one file per backend.
 
-Nothing in this module claims that ``can_be_hired`` is enforced anywhere. It is
-a value the projection carries and the store normalises away; no guard reads it.
+``can_be_hired`` is asserted here as a value the projection carries and the
+store normalises away; the hire guard that enforces it lives in ``akgentic-tool``.
 """
 
 from __future__ import annotations
@@ -310,6 +310,29 @@ class TestTheMigrationCore:
         assert store.load_team(uuid.UUID(str(third["team_id"]))) is not None
         assert store.load_team(uuid.UUID(str(broken["team_id"]))) is None
         assert str(broken["team_id"]) in caplog.text
+
+    def test_a_legacy_card_with_two_cards_for_one_role_is_counted_failed(
+        self, store: InMemoryEventStore, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A role names one card: such a stored team is refused, not converted.
+
+        No winner is picked and the run continues; the failure names the team
+        and the role.
+        """
+        first = _legacy_document()
+        conflicting = _legacy_document()
+        conflicting["team_card"]["members"].append(
+            _make_member("ghost", "Worker", StubAgent).model_dump()
+        )
+        third = _legacy_document()
+
+        with caplog.at_level(logging.ERROR, logger="akgentic.team.migration"):
+            report = migrate_documents([first, conflicting, third], store)
+
+        assert report == MigrationReport(converted=2, skipped=0, failed=1)
+        assert store.load_team(uuid.UUID(str(conflicting["team_id"]))) is None
+        assert str(conflicting["team_id"]) in caplog.text
+        assert "Role 'Worker' has two different agent cards" in caplog.text
 
     def test_a_document_that_is_not_a_mapping_is_a_failure(
         self, store: InMemoryEventStore

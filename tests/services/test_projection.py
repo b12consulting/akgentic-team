@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 from typing import Any
 
 import pytest
@@ -18,6 +20,7 @@ from akgentic.team.projection import (
     TeamProjection,
     derive_team_projection,
     hash_agent_card,
+    storable_agent_card,
 )
 
 # ---------------------------------------------------------------------------
@@ -63,8 +66,12 @@ def _writer_ref(projection: TeamProjection) -> AgentCardRef:
     return next(ref for ref in projection.agent_cards if ref.role == "Writer")
 
 
-def _three_level_card() -> TeamCard:
-    """A card with an entry point, two first-layer members and one grandchild."""
+def _three_level_card(profiles: list[AgentCard] | None = None) -> TeamCard:
+    """A card with an entry point, two first-layer members and one grandchild.
+
+    *profiles* are passed at construction, so the ``TeamCard`` validator flags
+    them hireable; assigning ``agent_profiles`` afterwards would skip it.
+    """
     return TeamCard(
         name="deep-team",
         description="A team three levels deep",
@@ -77,6 +84,7 @@ def _three_level_card() -> TeamCard:
             ),
             _make_member("@Writer", "Writer"),
         ],
+        agent_profiles=profiles or [],
     )
 
 
@@ -131,11 +139,13 @@ class TestHashAgentCard:
         assert "can_be_hired" in AgentCard.model_fields
 
     def test_can_be_hired_is_excluded_from_the_hash(self) -> None:
-        """AC 17: hireability is a property of the team, not of the card.
+        """AC 17: hireability rides on the ref, not in the stored bytes.
 
-        A card reached through ``agent_profiles`` and the same card reached
-        through the member tree must address one stored blob, or 31-7's store
-        would hold two copies differing in a boolean.
+        The card's own flag is the hiring policy, but ``TeamCard`` sets it on a
+        copy of every profile card. A card reached through ``agent_profiles``
+        and the same card reached through the member tree must address one
+        stored blob, or 31-7's store would hold two copies differing in a
+        boolean.
 
         Mutation-verified: including ``can_be_hired`` in the canonicalisation
         turns this red.
@@ -202,8 +212,7 @@ class TestDeriveTeamProjection:
 
     def test_agent_profiles_roles_are_included_and_marked_hireable(self) -> None:
         """AC 10: a role sourced only from the tree is not hireable."""
-        tc = _three_level_card()
-        tc.agent_profiles = [_make_card("@Specialist", "Specialist")]
+        tc = _three_level_card(profiles=[_make_card("@Specialist", "Specialist")])
 
         projection = derive_team_projection(tc)
 
@@ -220,8 +229,7 @@ class TestDeriveTeamProjection:
         self,
     ) -> None:
         """AC 11."""
-        tc = _three_level_card()
-        tc.agent_profiles = [_make_card("@AnotherWriter", "Writer")]
+        tc = _three_level_card(profiles=[_make_card("@Writer", "Writer")])
 
         projection = derive_team_projection(tc)
 
@@ -230,65 +238,60 @@ class TestDeriveTeamProjection:
         assert writers[0].can_be_hired is True
         assert len(projection.cards) == len(projection.agent_cards)
 
-    def test_the_profiles_card_is_the_one_that_survives_the_dedup(self) -> None:
-        """AC 15: WHICH card wins, not how many are left.
+    def test_a_dual_listed_role_keeps_the_profiles_flagged_copy(self) -> None:
+        """The profiles loop assigns, so the profile's flagged copy is the one kept.
 
-        The two cards for ``Writer`` differ in ``description`` and ``skills``, so
-        the surviving one is identifiable by content rather than by a count. A
-        spec that only pins ``len(writers) == 1`` and the hireable flag stays
-        green under either precedence — which is exactly how the tree-wins
-        behaviour survived unnoticed.
+        ``TeamCard`` allows one card per role, so the tree card and the profile
+        card of a dual-listed role hash the same and differ only in
+        ``can_be_hired``: the tree's reads ``False``, the profile's validator
+        copy reads ``True``. Which object survives is therefore what keeps the
+        role hireable. Mutation-verified: a ``setdefault`` in the profiles loop
+        of ``_collect_cards_by_role`` turns this red.
         """
-        tc = _three_level_card()
-        profile = _make_card("@AnotherWriter", "Writer")
-        profile.description = "Hired to write, not the one already writing"
-        profile.skills = ["ghostwriting"]
-        tc.agent_profiles = [profile]
-
+        profile = _make_card("@Writer", "Writer")
+        tc = _three_level_card(profiles=[profile])
         tree_card = tc.agent_cards["@Writer"]
-        assert tree_card.description != profile.description
-        assert tree_card.skills != profile.skills
+        assert tree_card.can_be_hired is False
 
         projection = derive_team_projection(tc)
 
         survivor = next(c for c in projection.cards if c.role == "Writer")
-        assert survivor.description == profile.description
-        assert survivor.skills == profile.skills
+        assert survivor is tc.agent_profiles[0]
+        assert survivor.can_be_hired is True
 
         ref = next(r for r in projection.agent_cards if r.role == "Writer")
-        assert ref.card_hash == hash_agent_card(
-            profile.model_copy(update={"can_be_hired": True})
-        )
-        assert ref.card_hash != hash_agent_card(tree_card)
+        assert ref.card_hash == hash_agent_card(tree_card)
+        assert ref.card_hash == hash_agent_card(profile)
 
-    def test_the_overriding_profile_keeps_the_role_at_its_tree_position(self) -> None:
-        """AC 14: only the card behind the role changes, never its position.
+    def test_a_dual_listed_role_keeps_its_tree_position(self) -> None:
+        """AC 14: the profile's copy replaces the tree's, never its position.
 
         Assignment on an existing dict key does not move it, so ``agent_cards``
         keeps its discovery order — entry point, tree, then profiles-only roles.
         """
-        tc = _three_level_card()
-        tc.agent_profiles = [
-            _make_card("@AnotherWriter", "Writer"),
-            _make_card("@Specialist", "Specialist"),
-        ]
+        tc = _three_level_card(
+            profiles=[
+                _make_card("@Writer", "Writer"),
+                _make_card("@Specialist", "Specialist"),
+            ]
+        )
 
         roles = [r.role for r in derive_team_projection(tc).agent_cards]
 
         assert roles == ["Lead", "Analyst", "Junior", "Writer", "Specialist"]
 
-    def test_two_members_sharing_a_role_give_two_refs_and_one_card(self) -> None:
+    def test_two_instances_of_one_role_give_two_refs_and_one_card(self) -> None:
         """AC 12: both identities are addressable; the card behind them is one."""
         tc = TeamCard(
             name="twin-team",
             description="Two writers",
             entry_point=_make_member("@Lead", "Lead"),
-            members=[_make_member("@WriterA", "Writer"), _make_member("@WriterB", "Writer")],
+            members=[_make_member("@Writer", "Writer", headcount=2)],
         )
 
         projection = derive_team_projection(tc)
 
-        assert [r.name for r in projection.supervisors] == ["@WriterA", "@WriterB"]
+        assert [r.name for r in projection.supervisors] == ["@Writer_0", "@Writer_1"]
         assert [r.role for r in projection.supervisors] == ["Writer", "Writer"]
         assert [c.role for c in projection.agent_cards] == ["Lead", "Writer"]
         assert len(projection.cards) == 2
@@ -320,8 +323,7 @@ class TestDeriveTeamProjection:
 
     def test_the_cards_list_matches_agent_cards_in_order(self) -> None:
         """AC 8: the refs and the cards 31-7 will persist are parallel."""
-        tc = _three_level_card()
-        tc.agent_profiles = [_make_card("@Specialist", "Specialist")]
+        tc = _three_level_card(profiles=[_make_card("@Specialist", "Specialist")])
 
         projection = derive_team_projection(tc)
 
@@ -331,7 +333,12 @@ class TestDeriveTeamProjection:
             assert card.can_be_hired == ref.can_be_hired
 
     def test_the_input_card_is_not_mutated(self) -> None:
-        """AC 13: the hireable flag is applied to a copy, never written back."""
+        """AC 13: the derivation writes nothing back.
+
+        ``TeamCard`` validation already flagged its own copies of the profile
+        cards; the caller's card objects still read ``False``, and deriving the
+        projection leaves the ``TeamCard`` exactly as validation left it.
+        """
         profile = _make_card("@Specialist", "Specialist")
         tree_card = _make_card("@Writer", "Writer")
         tc = TeamCard(
@@ -339,7 +346,7 @@ class TestDeriveTeamProjection:
             description="Nothing here gets flagged",
             entry_point=_make_member("@Lead", "Lead"),
             members=[TeamCardMember(card=tree_card)],
-            agent_profiles=[profile, _make_card("@AnotherWriter", "Writer")],
+            agent_profiles=[profile, _make_card("@Writer", "Writer")],
         )
         before = tc.model_dump()
 
@@ -348,9 +355,8 @@ class TestDeriveTeamProjection:
         assert profile.can_be_hired is False
         assert tree_card.can_be_hired is False
         assert all(card.can_be_hired is False for card in tc.agent_cards.values())
-        assert all(card.can_be_hired is False for card in tc.agent_profiles)
+        assert all(card.can_be_hired is True for card in tc.agent_profiles)
         assert tc.model_dump() == before
-        # ...and the projection did flag its own copies.
         assert any(card.can_be_hired for card in projection.cards)
 
     def test_one_role_reached_two_ways_gives_refs_differing_only_in_the_flag(
@@ -395,10 +401,9 @@ class TestDeriveTeamProjection:
         assert source.count("hash_agent_card(") == 1
 
     def test_the_projection_round_trips(self) -> None:
-        tc = _three_level_card()
+        tc = _three_level_card(profiles=[_make_card("@Specialist", "Specialist")])
         tc.message_types = [UserMessage]
         tc.metadata_type = SampleMetadata
-        tc.agent_profiles = [_make_card("@Specialist", "Specialist")]
 
         projection = derive_team_projection(tc)
         restored = TeamProjection.model_validate(projection.model_dump())
@@ -407,6 +412,105 @@ class TestDeriveTeamProjection:
         assert restored.metadata_type is SampleMetadata
         assert restored.agent_cards == projection.agent_cards
         assert restored.supervisors == projection.supervisors
+
+
+class TestTheCardFlagAloneDecidesHireability:
+    """The projection reads each surviving card's own ``can_be_hired`` (ADR-32)."""
+
+    def test_a_member_flagged_hireable_with_no_profiles_gives_a_hireable_ref(self) -> None:
+        flagged = _make_card("@Writer", "Writer").model_copy(update={"can_be_hired": True})
+        tc = TeamCard(
+            name="flagged-team",
+            description="A member hireable by its own card",
+            entry_point=_make_member("@Lead", "Lead"),
+            members=[TeamCardMember(card=flagged)],
+        )
+        assert tc.agent_profiles == []
+
+        projection = derive_team_projection(tc)
+
+        assert _writer_ref(projection).can_be_hired is True
+        writer_card = next(c for c in projection.cards if c.role == "Writer")
+        assert writer_card.can_be_hired is True
+
+    def test_a_member_left_at_the_default_is_not_hireable(self) -> None:
+        projection = derive_team_projection(_three_level_card())
+
+        assert all(ref.can_be_hired is False for ref in projection.agent_cards)
+        assert all(card.can_be_hired is False for card in projection.cards)
+
+    def test_a_dual_listed_role_is_hireable_through_its_one_card(self) -> None:
+        tc = _three_level_card(profiles=[_make_card("@Writer", "Writer")])
+        assert tc.agent_cards["@Writer"].can_be_hired is False
+
+        projection = derive_team_projection(tc)
+
+        assert _writer_ref(projection).can_be_hired is True
+        survivor = next(c for c in projection.cards if c.role == "Writer")
+        assert survivor.can_be_hired is True
+        assert hash_agent_card(survivor) == hash_agent_card(tc.agent_cards["@Writer"])
+
+    def test_every_ref_carries_its_surviving_cards_flag(self) -> None:
+        flagged = _make_card("@Writer", "Writer").model_copy(update={"can_be_hired": True})
+        tc = TeamCard(
+            name="mixed-team",
+            description="One flagged member, one profile, one plain member",
+            entry_point=_make_member("@Lead", "Lead"),
+            members=[TeamCardMember(card=flagged), _make_member("@Analyst", "Analyst")],
+            agent_profiles=[_make_card("@Specialist", "Specialist")],
+        )
+
+        projection = derive_team_projection(tc)
+
+        assert {r.role: r.can_be_hired for r in projection.agent_cards} == {
+            "Lead": False,
+            "Writer": True,
+            "Analyst": False,
+            "Specialist": True,
+        }
+        for card, ref in zip(projection.cards, projection.agent_cards, strict=True):
+            assert card.can_be_hired is ref.can_be_hired
+
+
+class TestTheHashDoesNotMove:
+    """Stored hashes stay valid: the canonical form is pinned, not a digest.
+
+    A digest literal pins ``akgentic-core``'s serialized shape as well, so it
+    differs between core versions. These pin this package's hash rule only,
+    and hold on any core version.
+    """
+
+    def test_the_hash_is_sha256_of_the_sorted_compact_dump_without_the_flag(self) -> None:
+        card = _make_card("@Lead", "Lead", metadata={"tier": "gold", "area": "north"})
+        payload = card.model_dump(mode="json")
+        del payload["can_be_hired"]
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+        assert hash_agent_card(card) == hashlib.sha256(canonical.encode()).hexdigest(), (
+            "hash_agent_card's canonical form moved, so every stored card hash "
+            "moves with it (ADR-26 §5b)."
+        )
+
+    def test_the_card_its_hireable_copy_and_its_stored_form_share_one_hash(self) -> None:
+        card = _make_card("@Lead", "Lead")
+        hireable = card.model_copy(update={"can_be_hired": True})
+
+        assert hash_agent_card(hireable) == hash_agent_card(card)
+        assert hash_agent_card(storable_agent_card(hireable)) == hash_agent_card(card)
+
+    def test_dict_insertion_order_does_not_move_the_hash(self) -> None:
+        """Two equal cards built along different paths address one stored blob.
+
+        Mutation-verified: dropping ``sort_keys=True`` turns this red.
+        """
+        built = _make_card("@Lead", "Lead", metadata={"tier": "gold", "area": "north"})
+        validated = AgentCard.model_validate(
+            built.model_dump() | {"metadata": {"area": "north", "tier": "gold"}}
+        )
+
+        assert list(validated.metadata) != list(built.metadata)
+        assert validated == built
+        assert hash_agent_card(validated) == hash_agent_card(built)
 
 
 # ---------------------------------------------------------------------------

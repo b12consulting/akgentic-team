@@ -395,7 +395,7 @@ class EventStore(Protocol):
         The contract every backend honours:
 
         * **Keyed by content hash.** The key is
-          :func:`akgentic.team.projection.hash_agent_card` of the card, and
+          :func:`akgentic.team.models.hash_agent_card` of the card, and
           nothing else. The store is shared across teams: a card reached by ten
           teams is one blob.
         * **Idempotent by content.** Saving the same card twice, or from two

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import pytest
 from akgentic.core.agent_card import AgentCard
+from akgentic.core.agent_config import BaseConfig
 from akgentic.core.messages import UserMessage
+from pydantic import ValidationError
 
 from akgentic.team.models import TeamCard, TeamCardMember
+from akgentic.team.projection import derive_team_projection
 
 from .conftest import AcmeTeamMetadata, make_agent_card, make_team_card
 
@@ -377,3 +380,277 @@ class TestTeamCardSerialization:
         restored = TeamCard.model_validate(dumped)
         assert len(restored.message_types) == 1
         assert restored.message_types[0] is UserMessage
+
+
+class TestTeamCardFlagsProfilesHireable:
+    """Every ``agent_profiles`` card is set hireable on validation, on a copy."""
+
+    def test_a_profile_built_not_hireable_comes_out_hireable(self) -> None:
+        profile = make_agent_card(name="analyst", role="Analyst")
+        assert profile.can_be_hired is False
+
+        tc = make_team_card(profiles=[profile])
+
+        assert tc.agent_profiles[0].can_be_hired is True
+
+    def test_the_callers_card_is_untouched_and_the_entry_is_a_copy(self) -> None:
+        """The catalog may hand one ``AgentCard`` object to several teams."""
+        profile = make_agent_card(name="analyst", role="Analyst")
+
+        tc = make_team_card(profiles=[profile])
+
+        assert profile.can_be_hired is False
+        assert tc.agent_profiles[0] is not profile
+
+    def test_a_profile_already_hireable_keeps_its_identity(self) -> None:
+        profile = make_agent_card(name="analyst", role="Analyst").model_copy(
+            update={"can_be_hired": True}
+        )
+
+        tc = make_team_card(profiles=[profile])
+
+        assert tc.agent_profiles[0] is profile
+
+    def test_every_profile_is_flagged_and_the_order_is_kept(self) -> None:
+        profiles = [
+            make_agent_card(name="analyst", role="Analyst"),
+            make_agent_card(name="scribe", role="Scribe").model_copy(update={"can_be_hired": True}),
+        ]
+
+        tc = make_team_card(profiles=profiles)
+
+        assert [(c.role, c.can_be_hired) for c in tc.agent_profiles] == [
+            ("Analyst", True),
+            ("Scribe", True),
+        ]
+
+    def test_model_validate_from_a_dump_flags_the_profiles(self) -> None:
+        """The catalog and CLI YAML path: a dump validated back reads ``True``."""
+        tc = make_team_card(profiles=[make_agent_card(name="analyst", role="Analyst")])
+        dumped = tc.model_dump()
+        dumped["agent_profiles"][0]["can_be_hired"] = False
+
+        restored = TeamCard.model_validate(dumped)
+
+        assert restored.agent_profiles[0].can_be_hired is True
+
+    def test_member_cards_are_not_flagged(self) -> None:
+        """Only ``agent_profiles`` is set; a member card keeps its own flag."""
+        tc = make_team_card(
+            member_names=["worker"],
+            member_roles=["Worker"],
+            profiles=[make_agent_card(name="analyst", role="Analyst")],
+        )
+
+        assert all(c.can_be_hired is False for c in tc.agent_cards.values())
+
+    def test_the_flagged_copy_keeps_a_field_agent_card_does_not_declare(self) -> None:
+        """Golden Rule 12: the copy is derived, never rebuilt field by field.
+
+        A rebuild naming every ``AgentCard`` field today would pass every other
+        test here and drop the field ``akgentic-core`` adds tomorrow.
+
+        Mutation-verified: an enumerated ``AgentCard(...)`` in place of the
+        ``model_copy`` turns this red.
+        """
+        profile = _CardWithExtraField(
+            description="Test agent: Analyst",
+            agent_class="tests.fixtures.MockAgent",
+            config=BaseConfig(name="analyst", role="Analyst"),
+        )
+        assert profile.can_be_hired is False
+
+        tc = make_team_card(profiles=[profile])
+
+        flagged = tc.agent_profiles[0]
+        assert isinstance(flagged, _CardWithExtraField)
+        assert flagged.extra_field == "sentinel"
+        assert flagged.can_be_hired is True
+
+    def test_a_team_built_without_profiles_does_not_report_them_as_set(self) -> None:
+        """The validator writes ``agent_profiles`` only when it flags a card.
+
+        An unconditional write marks the field as set, so ``exclude_unset``
+        dumps and ``model_fields_set`` would report profiles nobody passed.
+        """
+        tc = TeamCard(
+            name="bare-team",
+            description="No profiles",
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+        )
+
+        assert "agent_profiles" not in tc.model_fields_set
+        assert tc.agent_profiles == []
+
+    def test_already_hireable_profiles_are_kept_as_given(self) -> None:
+        profiles = [
+            make_agent_card(name="analyst", role="Analyst").model_copy(
+                update={"can_be_hired": True}
+            ),
+            make_agent_card(name="scribe", role="Scribe").model_copy(update={"can_be_hired": True}),
+        ]
+
+        tc = make_team_card(profiles=profiles)
+
+        assert len(tc.agent_profiles) == len(profiles)
+        assert all(kept is given for kept, given in zip(tc.agent_profiles, profiles, strict=True))
+
+
+class TestTeamCardHoldsOneCardPerRole:
+    """A role names one card across the entry point, the tree and ``agent_profiles``.
+
+    "Different" is a different ``hash_agent_card``, which leaves out
+    ``can_be_hired``. Conflicts are passed at construction or through
+    ``model_validate``: assignment and ``model_copy`` skip validation.
+    """
+
+    @staticmethod
+    def _assert_refused(error: pytest.ExceptionInfo[ValidationError], *names: str) -> None:
+        """Read the validator's own message, not ``str(error)``, which echoes the input."""
+        message = error.value.errors()[0]["msg"]
+        for name in names:
+            assert f"'{name}'" in message, f"{name!r} missing from: {message}"
+
+    @pytest.mark.parametrize(
+        ("first_hireable", "second_hireable"),
+        [(False, False), (True, False)],
+        ids=["flags-agree", "flags-differ"],
+    )
+    def test_two_members_of_one_role_with_different_cards_are_refused(
+        self, first_hireable: bool, second_hireable: bool
+    ) -> None:
+        first = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": first_hireable}
+        )
+        second = make_agent_card(name="ghost", role="Writer").model_copy(
+            update={"can_be_hired": second_hireable}
+        )
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard(
+                entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+                members=[TeamCardMember(card=first), TeamCardMember(card=second)],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_a_member_and_a_differing_profile_of_one_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(
+                member_names=["writer"],
+                member_roles=["Writer"],
+                profiles=[make_agent_card(name="ghost", role="Writer")],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_two_differing_profiles_of_one_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(
+                profiles=[
+                    make_agent_card(name="writer", role="Writer"),
+                    make_agent_card(name="ghost", role="Writer"),
+                ],
+            )
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    def test_the_entry_point_and_a_differing_member_of_its_role_are_refused(self) -> None:
+        with pytest.raises(ValidationError) as error:
+            make_team_card(member_names=["deputy"], member_roles=["Lead"])
+
+        self._assert_refused(error, "Lead", "lead", "deputy")
+
+    def test_a_grandchild_and_a_differing_top_level_member_are_refused(self) -> None:
+        grandchild = TeamCardMember(card=make_agent_card(name="junior", role="Writer"))
+        writer = TeamCardMember(card=make_agent_card(name="writer", role="Writer"))
+        analyst = TeamCardMember(
+            card=make_agent_card(name="analyst", role="Analyst"),
+            members=[
+                TeamCardMember(
+                    card=make_agent_card(name="editor", role="Editor"),
+                    members=[grandchild],
+                )
+            ],
+        )
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard(
+                entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+                members=[analyst, writer],
+            )
+
+        self._assert_refused(error, "Writer", "junior", "writer")
+
+    def test_model_validate_of_a_dump_carrying_the_conflict_is_refused(self) -> None:
+        """The catalog and CLI YAML path."""
+        tc = make_team_card(
+            member_names=["writer"],
+            member_roles=["Writer"],
+            profiles=[make_agent_card(name="writer", role="Writer")],
+        )
+        dumped = tc.model_dump()
+        dumped["agent_profiles"][0] = make_agent_card(name="ghost", role="Writer").model_dump()
+
+        with pytest.raises(ValidationError) as error:
+            TeamCard.model_validate(dumped)
+
+        self._assert_refused(error, "Writer", "writer", "ghost")
+
+    @pytest.mark.parametrize("member_hireable", [False, True], ids=["member-false", "member-true"])
+    @pytest.mark.parametrize("profile_hireable", [False, True], ids=["built-false", "built-true"])
+    def test_the_same_card_as_member_and_profile_passes_and_is_hireable(
+        self, profile_hireable: bool, member_hireable: bool
+    ) -> None:
+        """Every flag combination: the hash leaves ``can_be_hired`` out."""
+        member = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": member_hireable}
+        )
+        profile = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": profile_hireable}
+        )
+
+        tc = TeamCard(
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+            members=[TeamCardMember(card=member)],
+            agent_profiles=[profile],
+        )
+
+        projection = derive_team_projection(tc)
+        writer_ref = next(ref for ref in projection.agent_cards if ref.role == "Writer")
+        writer_card = next(card for card in projection.cards if card.role == "Writer")
+        assert writer_ref.can_be_hired is True
+        assert writer_card.can_be_hired is True
+
+    def test_the_same_card_twice_in_the_profiles_passes(self) -> None:
+        tc = make_team_card(
+            profiles=[
+                make_agent_card(name="writer", role="Writer"),
+                make_agent_card(name="writer", role="Writer"),
+            ],
+        )
+
+        assert [card.config.name for card in tc.agent_profiles] == ["writer", "writer"]
+
+    def test_headcount_three_on_one_member_passes(self) -> None:
+        tc = TeamCard(
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+            members=[
+                TeamCardMember(card=make_agent_card(name="worker", role="Worker"), headcount=3)
+            ],
+        )
+
+        projection = derive_team_projection(tc)
+
+        assert [ref.name for ref in projection.supervisors] == [
+            "worker_0",
+            "worker_1",
+            "worker_2",
+        ]
+        assert [ref.role for ref in projection.agent_cards] == ["Lead", "Worker"]
+
+
+class _CardWithExtraField(AgentCard):
+    """An ``AgentCard`` carrying a field the base class does not declare."""
+
+    extra_field: str = "sentinel"

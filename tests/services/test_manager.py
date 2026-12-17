@@ -126,6 +126,7 @@ def _make_team_card(
     entry_point: TeamCardMember | None = None,
     members: list[TeamCardMember] | None = None,
     name: str = "test-team",
+    profiles: list[AgentCard] | None = None,
 ) -> TeamCard:
     ep = entry_point or _make_member("lead", "Lead")
     return TeamCard(
@@ -133,6 +134,7 @@ def _make_team_card(
         description="Test team",
         entry_point=ep,
         members=members or [],
+        agent_profiles=profiles or [],
     )
 
 
@@ -292,8 +294,7 @@ class TestTeamManagerCreate:
         they agree by construction — asserted here on the roles they share.
         """
         worker = _make_member("worker", "Worker")
-        tc = _make_team_card(members=[worker])
-        tc.agent_profiles = [_make_card("analyst", "Analyst")]
+        tc = _make_team_card(members=[worker], profiles=[_make_card("analyst", "Analyst")])
 
         runtime = manager.create_team(tc)
 
@@ -509,6 +510,24 @@ def _create_and_stop_team(
 
     Returns the team_id.
     """
+    tc = team_card or _make_team_card()
+    runtime = manager.create_team(tc, user_id="test-user")
+    return _inject_starts_and_stop(manager, event_store, tc, runtime)
+
+
+def _inject_starts_and_stop(
+    manager: TeamManager,
+    event_store: InMemoryEventStore | YamlEventStore,
+    tc: TeamCard,
+    runtime: TeamRuntime,
+) -> uuid.UUID:
+    """Inject a StartMessage per spawned actor of *runtime*, then stop the team.
+
+    The second half of ``_create_and_stop_team``, for a test that must inspect
+    the freshly created runtime before it is stopped.
+
+    Returns the team_id.
+    """
     from datetime import UTC, datetime
 
     from akgentic.core.actor_address_impl import ActorAddressProxy
@@ -517,9 +536,6 @@ def _create_and_stop_team(
     from akgentic.core.utils.deserializer import ActorAddressDict
 
     from akgentic.team.models import PersistedEvent
-
-    tc = team_card or _make_team_card()
-    runtime = manager.create_team(tc, user_id="test-user")
 
     team_id = runtime.id
     seq = 0
@@ -613,6 +629,53 @@ class TestTeamManagerResume:
         process = event_store.load_team(team_id)
         assert process is not None
         assert process.status == TeamStatus.RUNNING
+
+    @pytest.mark.parametrize("backend", ["memory", "yaml"])
+    def test_a_member_flagged_hireable_stays_hireable_through_a_restart(
+        self,
+        actor_system: ActorSystem,
+        tmp_path: Path,
+        backend: str,
+    ) -> None:
+        """A member card's own flag survives create -> stop -> resume.
+
+        ``Worker`` is a member whose card carries ``can_be_hired=True`` and the
+        team has no ``agent_profiles``; ``Scribe`` is a member left at the
+        default. The resumed catalog must match the created one: the card flag
+        is the only source of hireability.
+
+        Run against the in-memory fake and against ``YamlEventStore``, where the
+        ``Process`` and the cards cross real bytes between stop and resume.
+
+        Mutation-verified: deriving the ref's flag from ``agent_profiles``
+        membership in ``derive_team_projection`` turns the resumed half red
+        (``Worker`` comes back ``False``) while the created half stays green.
+        """
+        event_store: InMemoryEventStore | YamlEventStore = (
+            InMemoryEventStore() if backend == "memory" else YamlEventStore(tmp_path)
+        )
+        manager = TeamManager(actor_system=actor_system, event_store=event_store)
+        hireable_worker = TeamCardMember(
+            card=_make_card("worker", "Worker").model_copy(update={"can_be_hired": True})
+        )
+        scribe = _make_member("scribe", "Scribe")
+        tc = _make_team_card(members=[hireable_worker, scribe])
+        assert tc.agent_profiles == []
+        expected = {"Lead": False, "Worker": True, "Scribe": False}
+
+        created = manager.create_team(tc, user_id="test-user")
+        created_flags = {
+            c.role: c.can_be_hired for c in created.orchestrator_proxy.get_agent_catalog()
+        }
+        assert created_flags == expected
+
+        team_id = _inject_starts_and_stop(manager, event_store, tc, created)
+        resumed = manager.resume_team(team_id)
+
+        resumed_flags = {
+            c.role: c.can_be_hired for c in resumed.orchestrator_proxy.get_agent_catalog()
+        }
+        assert resumed_flags == expected
 
     def test_resume_running_raises(
         self,
