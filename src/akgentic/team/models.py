@@ -1,7 +1,8 @@
 """Domain models for team lifecycle management.
 
 TeamCard, TeamCardMember, TeamRuntime, TeamStatus, DescriptionOrigin, DeleteMode,
-AgentRef, AgentCardRef, AgentCardEntry, Process, PersistedEvent, AgentStateSnapshot.
+AgentRef, AgentCardRef, AgentCardEntry, Process, PersistedEvent, AgentStateSnapshot,
+and ``hash_agent_card``, the canonical content hash of an ``AgentCard``.
 """
 
 from __future__ import annotations

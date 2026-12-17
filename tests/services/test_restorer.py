@@ -3266,7 +3266,9 @@ class TestRestoreBuildsTheRuntimeFromTheProjection:
         DIFFERENT ``agent_class`` than the live entry member was spawned with —
         can no longer be built: ``TeamCard`` refuses two cards for one role.
         """
-        with pytest.raises(ValidationError, match="Lead"):
+        # The validator's own sentence: ``str(ValidationError)`` echoes the input,
+        # which carries "Lead" whatever the error is.
+        with pytest.raises(ValidationError, match="Role 'Lead' has two different agent cards"):
             _projection_team_card(
                 profiles=[_make_card("lead-profile", "Lead", agent_class=_OtherStubAgent)]
             )

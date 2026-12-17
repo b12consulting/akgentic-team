@@ -597,21 +597,40 @@ class TestTeamCardHoldsOneCardPerRole:
 
         self._assert_refused(error, "Writer", "writer", "ghost")
 
+    @pytest.mark.parametrize("member_hireable", [False, True], ids=["member-false", "member-true"])
     @pytest.mark.parametrize("profile_hireable", [False, True], ids=["built-false", "built-true"])
     def test_the_same_card_as_member_and_profile_passes_and_is_hireable(
-        self, profile_hireable: bool
+        self, profile_hireable: bool, member_hireable: bool
     ) -> None:
+        """Every flag combination: the hash leaves ``can_be_hired`` out."""
+        member = make_agent_card(name="writer", role="Writer").model_copy(
+            update={"can_be_hired": member_hireable}
+        )
         profile = make_agent_card(name="writer", role="Writer").model_copy(
             update={"can_be_hired": profile_hireable}
         )
 
-        tc = make_team_card(member_names=["writer"], member_roles=["Writer"], profiles=[profile])
+        tc = TeamCard(
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+            members=[TeamCardMember(card=member)],
+            agent_profiles=[profile],
+        )
 
         projection = derive_team_projection(tc)
         writer_ref = next(ref for ref in projection.agent_cards if ref.role == "Writer")
         writer_card = next(card for card in projection.cards if card.role == "Writer")
         assert writer_ref.can_be_hired is True
         assert writer_card.can_be_hired is True
+
+    def test_the_same_card_twice_in_the_profiles_passes(self) -> None:
+        tc = make_team_card(
+            profiles=[
+                make_agent_card(name="writer", role="Writer"),
+                make_agent_card(name="writer", role="Writer"),
+            ],
+        )
+
+        assert [card.config.name for card in tc.agent_profiles] == ["writer", "writer"]
 
     def test_headcount_three_on_one_member_passes(self) -> None:
         tc = TeamCard(
