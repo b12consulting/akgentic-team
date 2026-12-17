@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from akgentic.core.agent_card import AgentCard
+from akgentic.core.agent_config import BaseConfig
 from akgentic.core.messages import UserMessage
 
 from akgentic.team.models import TeamCard, TeamCardMember
@@ -440,3 +441,60 @@ class TestTeamCardFlagsProfilesHireable:
         )
 
         assert all(c.can_be_hired is False for c in tc.agent_cards.values())
+
+    def test_the_flagged_copy_keeps_a_field_agent_card_does_not_declare(self) -> None:
+        """Golden Rule 12: the copy is derived, never rebuilt field by field.
+
+        A rebuild naming every ``AgentCard`` field today would pass every other
+        test here and drop the field ``akgentic-core`` adds tomorrow.
+
+        Mutation-verified: an enumerated ``AgentCard(...)`` in place of the
+        ``model_copy`` turns this red.
+        """
+        profile = _CardWithExtraField(
+            description="Test agent: Analyst",
+            agent_class="tests.fixtures.MockAgent",
+            config=BaseConfig(name="analyst", role="Analyst"),
+        )
+        assert profile.can_be_hired is False
+
+        tc = make_team_card(profiles=[profile])
+
+        flagged = tc.agent_profiles[0]
+        assert isinstance(flagged, _CardWithExtraField)
+        assert flagged.extra_field == "sentinel"
+        assert flagged.can_be_hired is True
+
+    def test_a_team_built_without_profiles_does_not_report_them_as_set(self) -> None:
+        """The validator writes ``agent_profiles`` only when it flags a card.
+
+        An unconditional write marks the field as set, so ``exclude_unset``
+        dumps and ``model_fields_set`` would report profiles nobody passed.
+        """
+        tc = TeamCard(
+            name="bare-team",
+            description="No profiles",
+            entry_point=TeamCardMember(card=make_agent_card(name="lead", role="Lead")),
+        )
+
+        assert "agent_profiles" not in tc.model_fields_set
+        assert tc.agent_profiles == []
+
+    def test_already_hireable_profiles_are_kept_as_given(self) -> None:
+        profiles = [
+            make_agent_card(name="analyst", role="Analyst").model_copy(
+                update={"can_be_hired": True}
+            ),
+            make_agent_card(name="scribe", role="Scribe").model_copy(update={"can_be_hired": True}),
+        ]
+
+        tc = make_team_card(profiles=profiles)
+
+        assert len(tc.agent_profiles) == len(profiles)
+        assert all(kept is given for kept, given in zip(tc.agent_profiles, profiles, strict=True))
+
+
+class _CardWithExtraField(AgentCard):
+    """An ``AgentCard`` carrying a field the base class does not declare."""
+
+    extra_field: str = "sentinel"

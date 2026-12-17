@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 from typing import Any
 
 import pytest
@@ -18,6 +20,7 @@ from akgentic.team.projection import (
     TeamProjection,
     derive_team_projection,
     hash_agent_card,
+    storable_agent_card,
 )
 
 # ---------------------------------------------------------------------------
@@ -136,11 +139,13 @@ class TestHashAgentCard:
         assert "can_be_hired" in AgentCard.model_fields
 
     def test_can_be_hired_is_excluded_from_the_hash(self) -> None:
-        """AC 17: hireability is a property of the team, not of the card.
+        """AC 17: hireability rides on the ref, not in the stored bytes.
 
-        A card reached through ``agent_profiles`` and the same card reached
-        through the member tree must address one stored blob, or 31-7's store
-        would hold two copies differing in a boolean.
+        The card's own flag is the hiring policy, but ``TeamCard`` sets it on a
+        copy of every profile card. A card reached through ``agent_profiles``
+        and the same card reached through the member tree must address one
+        stored blob, or 31-7's store would hold two copies differing in a
+        boolean.
 
         Mutation-verified: including ``can_be_hired`` in the canonicalisation
         turns this red.
@@ -473,22 +478,44 @@ class TestTheCardFlagAloneDecidesHireability:
 
 
 class TestTheHashDoesNotMove:
-    """Making the card flag authoritative must not move any stored hash."""
+    """Stored hashes stay valid: the canonical form is pinned, not a digest.
 
-    _PINNED_HASH = "bcf6ab2a5522da019ed10632c24aaddb0b2955dac6dc8091cdba3022da9a886f"
+    A digest literal pins ``akgentic-core``'s serialized shape as well, so it
+    differs between core versions. These pin this package's hash rule only,
+    and hold on any core version.
+    """
 
-    def test_the_hash_of_a_fixed_card_is_pinned(self) -> None:
-        card = _make_card("@Lead", "Lead")
-        assert hash_agent_card(card) == self._PINNED_HASH, (
-            "hash_agent_card moved. It must never move because of can_be_hired "
-            "(ADR-26 §5b, ADR-32); an akgentic-core change to AgentCard's "
-            "serialized shape is the only legitimate reason to update this literal."
+    def test_the_hash_is_sha256_of_the_sorted_compact_dump_without_the_flag(self) -> None:
+        card = _make_card("@Lead", "Lead", metadata={"tier": "gold", "area": "north"})
+        payload = card.model_dump(mode="json")
+        del payload["can_be_hired"]
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+        assert hash_agent_card(card) == hashlib.sha256(canonical.encode()).hexdigest(), (
+            "hash_agent_card's canonical form moved, so every stored card hash "
+            "moves with it (ADR-26 §5b)."
         )
 
-    def test_the_hireable_copy_has_the_same_hash(self) -> None:
+    def test_the_card_its_hireable_copy_and_its_stored_form_share_one_hash(self) -> None:
         card = _make_card("@Lead", "Lead")
         hireable = card.model_copy(update={"can_be_hired": True})
-        assert hash_agent_card(hireable) == self._PINNED_HASH
+
+        assert hash_agent_card(hireable) == hash_agent_card(card)
+        assert hash_agent_card(storable_agent_card(hireable)) == hash_agent_card(card)
+
+    def test_dict_insertion_order_does_not_move_the_hash(self) -> None:
+        """Two equal cards built along different paths address one stored blob.
+
+        Mutation-verified: dropping ``sort_keys=True`` turns this red.
+        """
+        built = _make_card("@Lead", "Lead", metadata={"tier": "gold", "area": "north"})
+        validated = AgentCard.model_validate(
+            built.model_dump() | {"metadata": {"area": "north", "tier": "gold"}}
+        )
+
+        assert list(validated.metadata) != list(built.metadata)
+        assert validated == built
+        assert hash_agent_card(validated) == hash_agent_card(built)
 
 
 # ---------------------------------------------------------------------------

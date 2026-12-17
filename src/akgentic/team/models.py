@@ -130,9 +130,14 @@ class TeamCard(SerializableBaseModel):
         skips it, and so does ``tc.model_copy(update={"agent_profiles": ...})``:
         derive a card with new profiles by validating it again.
 
+        Writes ``agent_profiles`` only when a card needs flagging: an assignment
+        marks the field as set even when it changes nothing.
+
         Returns:
             This instance, with its profile cards flagged.
         """
+        if all(card.can_be_hired for card in self.agent_profiles):
+            return self
         self.agent_profiles = [
             card if card.can_be_hired else card.model_copy(update={"can_be_hired": True})
             for card in self.agent_profiles
