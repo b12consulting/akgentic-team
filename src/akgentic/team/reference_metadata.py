@@ -78,5 +78,5 @@ class FolderTeamMetadata(TeamMetadata):
     )
     description: str | None = Field(
         default=None,
-        description="Descsription of the workspace folder"
+        description="Description of the workspace folder"
     )
