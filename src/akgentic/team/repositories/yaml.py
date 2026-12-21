@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
+import threading
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -152,9 +153,16 @@ class YamlEventStore(EventStore):
         self._data_dir = data_dir
         # Coerced: delete_team dispatches by identity, so a wire string must not purge.
         self._delete_mode = DeleteMode(delete_mode)
+        # Windows refuses to replace or delete an open file. Held around file calls only,
+        # never across a call to another method of the store: it is not re-entrant.
+        self._lock = threading.Lock()
 
-    @staticmethod
-    def _atomic_write(path: Path, data: dict[str, object]) -> None:
+    def _read_text(self, path: Path) -> str:
+        """Return the text of *path*; the caller parses it outside the lock."""
+        with self._lock, open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def _atomic_write(self, path: Path, data: dict[str, object]) -> None:
         """Write YAML data atomically using write-to-temp-then-rename.
 
         Prevents corrupted partial files if the process crashes mid-write.
@@ -179,14 +187,15 @@ class YamlEventStore(EventStore):
             yaml.YAMLError: If *data* holds a value the safe dumper cannot
                 represent. ``path`` is left byte-identical.
         """
-        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-        try:
-            with open(fd, "w") as f:
-                yaml.safe_dump(data, f, default_flow_style=False)
-            Path(tmp).replace(path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        with self._lock:
+            fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+            try:
+                with open(fd, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(data, f, default_flow_style=False)
+                Path(tmp).replace(path)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
 
     def _team_dir(self, team_id: uuid.UUID) -> Path:
         """Return the directory path for a specific team.
@@ -288,19 +297,18 @@ class YamlEventStore(EventStore):
             is possible — or None if the file is absent or unparseable.
         """
         team_path = self._team_dir(team_id) / "team.yaml"
-        if not team_path.exists():
-            return None
         try:
-            with open(team_path) as f:
-                return yaml.safe_load(f)
+            return yaml.safe_load(self._read_text(team_path))
+        except FileNotFoundError:
+            return None
         except (yaml.YAMLError, ValueError) as exc:
             # ValueError is load-bearing, not defensive padding: a file that
-            # is not valid UTF-8 fails in the text stream's decode inside
-            # safe_load and surfaces as UnicodeDecodeError, a ValueError that
-            # is NOT a yaml.YAMLError. Together with the ValueError clause in
-            # _validate_team_data this reproduces exactly the one
-            # (yaml.YAMLError, ValueError) clause load_team used to have, so
-            # unreadable bytes stay a skip and never escape a list_teams call.
+            # is not valid UTF-8 fails in _read_text's decode and surfaces as
+            # UnicodeDecodeError, a ValueError that is NOT a yaml.YAMLError.
+            # Together with the ValueError clause in _validate_team_data this
+            # reproduces exactly the one (yaml.YAMLError, ValueError) clause
+            # load_team used to have, so unreadable bytes stay a skip and never
+            # escape a list_teams call.
             logger.error("Corrupted team.yaml for team %s: %s", team_id, exc)
             return None
 
@@ -533,7 +541,7 @@ class YamlEventStore(EventStore):
         team_dir.mkdir(parents=True, exist_ok=True)
         events_path = team_dir / "events.yaml"
         body = yaml.safe_dump(event.model_dump(), default_flow_style=False)
-        with open(events_path, "a") as f:
+        with self._lock, open(events_path, "a", encoding="utf-8") as f:
             f.write(f"---\n{body}")
         logger.debug("Appended event seq=%d for team %s", event.sequence, event.team_id)
 
@@ -584,12 +592,11 @@ class YamlEventStore(EventStore):
         lost rather than the log. That tolerance is deliberate.
         """
         events_path = self._team_dir(team_id) / "events.yaml"
-        if not events_path.exists():
-            return self._absent_log(team_id, after_event_id)
         try:
-            with open(events_path) as f:
-                docs = list(yaml.safe_load_all(f))
-        except yaml.YAMLError as exc:
+            docs = list(yaml.safe_load_all(self._read_text(events_path)))
+        except FileNotFoundError:
+            return self._absent_log(team_id, after_event_id)
+        except (yaml.YAMLError, ValueError) as exc:
             # The ERROR line stays — it names the team and is what an operator
             # greps for — but it is no longer the ONLY signal. Raising is.
             logger.error("Corrupted events.yaml for team %s: %s", team_id, exc)
@@ -674,9 +681,10 @@ class YamlEventStore(EventStore):
         snapshots: list[AgentStateSnapshot] = []
         for state_path in sorted(states_dir.glob("*.yaml")):
             try:
-                with open(state_path) as f:
-                    data = yaml.safe_load(f)
+                data = yaml.safe_load(self._read_text(state_path))
                 snapshots.append(AgentStateSnapshot.model_validate(data))
+            except FileNotFoundError:
+                continue
             except (yaml.YAMLError, ValueError) as exc:
                 logger.warning(
                     "Skipping corrupted state file %s for team %s: %s",
@@ -705,8 +713,7 @@ class YamlEventStore(EventStore):
         """
         state_path = self._team_dir(team_id) / "states" / f"{agent_id}.yaml"
         try:
-            with open(state_path) as f:
-                return AgentStateSnapshot.model_validate(yaml.safe_load(f))
+            return AgentStateSnapshot.model_validate(yaml.safe_load(self._read_text(state_path)))
         except FileNotFoundError:
             return None
         except (OSError, yaml.YAMLError, ValueError) as exc:
@@ -738,7 +745,7 @@ class YamlEventStore(EventStore):
         ``Process.model_validate``d, which would drop every key the current
         model does not know. The ``deleted`` check reads the raw dict, so a
         second retire leaves the file, ``updated_at`` included, untouched. The
-        check-then-write is unlocked for the same reason as there: this store
+        check-then-write is unlocked across its two steps, as there: this store
         is single-process by construction.
 
         An absent file is a no-op. A document that is not a mapping cannot take
@@ -766,7 +773,8 @@ class YamlEventStore(EventStore):
         """
         team_dir = self._team_dir(team_id)
         if team_dir.exists():
-            shutil.rmtree(team_dir)
+            with self._lock:
+                shutil.rmtree(team_dir)
             logger.debug("Deleted team directory %s", team_dir)
 
     def save_agent_cards(self, cards: list[AgentCard]) -> None:
@@ -815,8 +823,7 @@ class YamlEventStore(EventStore):
             )
         logger.debug("Saved %d agent cards to %s", len(cards), cards_dir)
 
-    @staticmethod
-    def _existing_first_seen(card_path: Path) -> datetime | None:
+    def _existing_first_seen(self, card_path: Path) -> datetime | None:
         """Return the stamp already on disk at *card_path*, or ``None``.
 
         ``None`` covers a bare pre-envelope file, an envelope whose stamp is
@@ -825,8 +832,7 @@ class YamlEventStore(EventStore):
         reclaim), so guessing here would be the one unsafe direction.
         """
         try:
-            with open(card_path) as f:
-                document = yaml.safe_load(f)
+            document = yaml.safe_load(self._read_text(card_path))
         except (OSError, yaml.YAMLError, ValueError) as exc:
             logger.warning("Could not read existing card file %s: %s", card_path.name, exc)
             return None
@@ -867,15 +873,14 @@ class YamlEventStore(EventStore):
                 logger.error("Skipping malformed agent card hash %r", card_hash)
                 continue
             card_path = cards_dir / f"{card_hash}.yaml"
-            if not card_path.exists():
-                continue
             try:
-                with open(card_path) as f:
-                    payload, _ = _read_card_document(yaml.safe_load(f))
+                payload, _ = _read_card_document(yaml.safe_load(self._read_text(card_path)))
                 resolved[card_hash] = AgentCard.model_validate(payload)
+            except FileNotFoundError:
+                continue
             except (yaml.YAMLError, ValueError) as exc:
                 # ValueError covers both a non-UTF-8 file (UnicodeDecodeError
-                # out of the text stream) and Pydantic's ValidationError, the
+                # out of _read_text) and Pydantic's ValidationError, the
                 # same pair _load_team_data and load_agent_states handle.
                 logger.error("Skipping corrupted agent card %s: %s", card_hash, exc)
         logger.debug("Resolved %d of %d agent cards", len(resolved), len(hashes))
@@ -924,8 +929,7 @@ class YamlEventStore(EventStore):
             if not _is_card_hash(card_path.stem):
                 continue
             try:
-                with open(card_path) as f:
-                    document = yaml.safe_load(f)
+                document = yaml.safe_load(self._read_text(card_path))
             except FileNotFoundError:
                 # Gone between the listing and the read: not a blob still held.
                 logger.debug("Agent card file %s vanished during enumeration", card_path.name)
