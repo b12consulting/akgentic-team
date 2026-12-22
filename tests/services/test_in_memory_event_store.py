@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import time
 import uuid
-from datetime import timedelta
 
 import pytest
 
@@ -374,9 +373,7 @@ class TestInMemoryEventStoreUpdateTeamDescription:
 
     def test_a_user_write_lands_and_latches(self) -> None:
         store = InMemoryEventStore()
-        process = make_process()
-        # Older by more than a clock tick, which is about 16 ms on Windows.
-        saved = process.model_copy(update={"updated_at": process.updated_at - timedelta(seconds=1)})
+        saved = make_process()
         store.save_team(saved)
 
         result = store.update_team_description(saved.team_id, "Mine", DescriptionOrigin.USER)
