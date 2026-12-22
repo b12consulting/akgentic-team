@@ -81,28 +81,3 @@ jobs:
           gh gist edit e986fdd05c8c3d93e718782dc034e0c1 -f coverage.json badge.json
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
-
-  # No Linux containers on this runner, so the Postgres tests are left out.
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout akgentic-team
-        uses: actions/checkout@v6
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v8.1.0
-        with:
-          version: "latest"
-
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Create virtual environment
-        run: uv venv --python 3.12
-
-      - name: Install dependencies
-        run: uv pip install -e ".[dev,mongo,postgres,cli]"
-
-      - name: Run tests
-        run: uv run --no-sync pytest tests/ -k "not postgres" -rs

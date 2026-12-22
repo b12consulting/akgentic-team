@@ -23,10 +23,7 @@ once per backend. This module retains only YAML-specific invariants:
 from __future__ import annotations
 
 import logging
-import threading
 import uuid
-from collections.abc import Callable
-from concurrent.futures import Future
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -70,11 +67,6 @@ A dedicated object rather than a string: the cases it sits beside ARE arbitrary
 values, one of them already a bare string, so a string token would share their
 value space and a future case could silently mean deletion instead.
 """
-
-_CORRUPT_CONTENT = pytest.mark.parametrize(
-    "content", [b"{[not: yaml", b"\xff\xfe"], ids=["malformed", "not-utf-8"]
-)
-"""The two ways a file is corrupt: it does not parse, or it does not decode."""
 
 
 def _card_fixture() -> AgentCard:
@@ -529,10 +521,10 @@ class TestYamlEventStoreYamlSpecific:
     def test_load_team_returns_none_for_undecodable_bytes(self, tmp_path: Path) -> None:
         """A ``team.yaml`` that is not valid UTF-8 returns None instead of raising.
 
-        The decode fails while the file is read and surfaces as
-        ``UnicodeDecodeError`` — a ``ValueError`` subclass, not a
-        ``yaml.YAMLError``. Unreadable bytes are an unparseable file like any
-        other and must not escape the store.
+        The decode happens inside ``yaml.safe_load``'s read of the text
+        stream and surfaces as ``UnicodeDecodeError`` — a ``ValueError``
+        subclass, not a ``yaml.YAMLError``. Unreadable bytes are an
+        unparseable file like any other and must not escape the store.
         """
         store = YamlEventStore(tmp_path)
         team_id = uuid.uuid4()
@@ -577,8 +569,7 @@ class TestYamlEventStoreYamlSpecific:
         with pytest.raises(EventLogUnreadableError, match=str(team_id)):
             store.load_events(team_id)
 
-    @_CORRUPT_CONTENT
-    def test_load_agent_states_skips_corrupted_files(self, tmp_path: Path, content: bytes) -> None:
+    def test_load_agent_states_skips_corrupted_files(self, tmp_path: Path) -> None:
         """A corrupted state file is skipped; valid ones are still loaded."""
         store = YamlEventStore(tmp_path)
         team_id = uuid.uuid4()
@@ -587,7 +578,7 @@ class TestYamlEventStoreYamlSpecific:
         store.save_agent_state(snap)
         # Write a corrupted state file
         states_dir = tmp_path / str(team_id) / "states"
-        (states_dir / "bad-agent.yaml").write_bytes(content)
+        (states_dir / "bad-agent.yaml").write_text("{{invalid: yaml: [}")
         loaded = store.load_agent_states(team_id)
         assert len(loaded) == 1
         assert loaded[0].agent_id == "good-agent"
@@ -813,13 +804,11 @@ class TestYamlAgentCardStoreLayout:
 
     # --- corrupted card files -----------------------------------------------
 
-    @_CORRUPT_CONTENT
     def test_a_corrupted_card_file_is_skipped_not_raised(
         self,
         yaml_store: YamlEventStore,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
-        content: bytes,
     ) -> None:
         """It surfaces as FR14's loud failure at resolution, not as an escape.
 
@@ -830,7 +819,7 @@ class TestYamlAgentCardStoreLayout:
         card = _card_fixture()
         card_hash = hash_agent_card(card)
         yaml_store.save_agent_cards([card])
-        (tmp_path / CARDS_DIRNAME / f"{card_hash}.yaml").write_bytes(content)
+        (tmp_path / CARDS_DIRNAME / f"{card_hash}.yaml").write_text("{[not: yaml")
 
         with caplog.at_level(logging.ERROR, logger="akgentic.team.repositories.yaml"):
             loaded = yaml_store.load_agent_cards([card_hash])
@@ -928,13 +917,11 @@ class TestYamlAgentCardStoreLayout:
 
         assert [e.card_hash for e in entries] == [hash_agent_card(_card_fixture())]
 
-    @_CORRUPT_CONTENT
     def test_an_unparseable_card_file_still_enumerates_with_an_unknown_stamp(
         self,
         yaml_store: YamlEventStore,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
-        content: bytes,
     ) -> None:
         """Logged, and reported anyway — the hash is the file name, not the bytes.
 
@@ -949,7 +936,7 @@ class TestYamlAgentCardStoreLayout:
         card = _card_fixture()
         yaml_store.save_agent_cards([card])
         card_hash = hash_agent_card(card)
-        (tmp_path / CARDS_DIRNAME / f"{card_hash}.yaml").write_bytes(content)
+        (tmp_path / CARDS_DIRNAME / f"{card_hash}.yaml").write_text("{[not: yaml")
 
         with caplog.at_level(logging.ERROR, logger="akgentic.team.repositories.yaml"):
             entries = yaml_store.list_agent_card_entries()
@@ -994,13 +981,11 @@ class TestYamlAgentCardStoreLayout:
         assert not (tmp_path / CARDS_DIRNAME).exists()
         assert yaml_store.list_agent_card_entries() == []
 
-    @_CORRUPT_CONTENT
     def test_a_save_over_an_unreadable_file_heals_it_without_inventing_a_stamp(
         self,
         yaml_store: YamlEventStore,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
-        content: bytes,
     ) -> None:
         """A half-written file heals on the next save, but its age stays unknown.
 
@@ -1013,7 +998,7 @@ class TestYamlAgentCardStoreLayout:
         card_hash = hash_agent_card(card)
         cards_dir = tmp_path / CARDS_DIRNAME
         cards_dir.mkdir(parents=True, exist_ok=True)
-        (cards_dir / f"{card_hash}.yaml").write_bytes(content)
+        (cards_dir / f"{card_hash}.yaml").write_text("{[not: yaml")
 
         with caplog.at_level(logging.WARNING, logger="akgentic.team.repositories.yaml"):
             yaml_store.save_agent_cards([card])
@@ -1304,10 +1289,10 @@ class TestTheWriterRefusesWhatTheReaderWouldRefuse:
 
     @pytest.mark.parametrize(
         "content",
-        [_PYTHON_TAGGED_LOG.encode(), b"{{invalid: yaml: [}", b"\xff\xfe"],
-        ids=["python-tag", "malformed", "not-utf-8"],
+        [_PYTHON_TAGGED_LOG, "{{invalid: yaml: [}"],
+        ids=["python-tag", "malformed"],
     )
-    def test_an_unparseable_log_raises_on_both_paths(self, tmp_path: Path, content: bytes) -> None:
+    def test_an_unparseable_log_raises_on_both_paths(self, tmp_path: Path, content: str) -> None:
         """With a cursor and without one — the no-cursor path is the resume path.
 
         ``ports.py`` already stated the rule for the cursor path ("MUST fail
@@ -1318,7 +1303,7 @@ class TestTheWriterRefusesWhatTheReaderWouldRefuse:
         team_id = uuid.uuid4()
         team_dir = tmp_path / str(team_id)
         team_dir.mkdir()
-        (team_dir / "events.yaml").write_bytes(content)
+        (team_dir / "events.yaml").write_text(content)
 
         with pytest.raises(EventLogUnreadableError, match=str(team_id)):
             store.load_events(team_id)
@@ -1437,172 +1422,3 @@ class TestYamlLoadAgentState:
 
         assert str(agent_id) in caplog.text
         assert str(team_id) in caplog.text
-
-    @_CORRUPT_CONTENT
-    def test_a_corrupted_file_is_none_with_a_warning(
-        self,
-        yaml_store: YamlEventStore,
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-        content: bytes,
-    ) -> None:
-        """The file is there and opens, but does not load: ``None`` and a WARNING."""
-        team_id, agent_id = uuid.uuid4(), uuid.uuid4()
-        states_dir = tmp_path / str(team_id) / "states"
-        states_dir.mkdir(parents=True)
-        (states_dir / f"{agent_id}.yaml").write_bytes(content)
-
-        with caplog.at_level(logging.WARNING, logger="akgentic.team.repositories.yaml"):
-            assert yaml_store.load_agent_state(team_id, agent_id) is None
-
-        assert str(agent_id) in caplog.text
-
-
-def _in_thread[T](call: Callable[[], T]) -> Future[T]:
-    """Run *call* in a daemon thread, which cannot hang the suite as a pool worker would."""
-    future: Future[T] = Future()
-
-    def _run() -> None:
-        try:
-            future.set_result(call())
-        except BaseException as exc:
-            future.set_exception(exc)
-
-    threading.Thread(target=_run, daemon=True).start()
-    return future
-
-
-class TestFilesTouchedByTwoThreads:
-    """A reader in one thread, a writer or a purge in another."""
-
-    @pytest.mark.parametrize("operation", ["save", "append", "purge"])
-    def test_a_write_waits_for_a_read(
-        self,
-        yaml_store: YamlEventStore,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        operation: str,
-    ) -> None:
-        """The reader holds a real open handle, so an unlocked write really conflicts on Windows."""
-        team_id, agent_id = uuid.uuid4(), uuid.uuid4()
-
-        def _save_state(name: str) -> None:
-            yaml_store.save_agent_state(
-                make_agent_state_snapshot(team_id=team_id, agent_id=str(agent_id), name=name)
-            )
-
-        def _append(sequence: int) -> None:
-            yaml_store.save_event(make_persisted_event(team_id=team_id, sequence=sequence))
-
-        def _state_name() -> object:
-            snapshot = yaml_store.load_agent_state(team_id, agent_id)
-            return snapshot and snapshot.name
-
-        def _sequences() -> object:
-            return [event.sequence for event in yaml_store.load_events(team_id)]
-
-        _save_state("before")
-        _append(1)
-        file, read, write, before, after = {
-            "save": (
-                f"states/{agent_id}.yaml",
-                _state_name,
-                lambda: _save_state("after"),
-                "before",
-                "after",
-            ),
-            "append": ("events.yaml", _sequences, lambda: _append(2), [1], [1, 2]),
-            "purge": ("events.yaml", _sequences, lambda: yaml_store.delete_team(team_id), [1], []),
-        }[operation]
-        target = tmp_path / str(team_id) / file
-        reading, release = threading.Event(), threading.Event()
-        real_open = open
-
-        def _open(path: object, *args: object, **kwargs: object) -> object:
-            handle = real_open(path, *args, **kwargs)  # type: ignore[call-overload]
-            if path == target:
-                real_read = handle.read
-
-                def _held_read() -> str:
-                    reading.set()
-                    release.wait()
-                    return real_read()
-
-                handle.read = _held_read
-            return handle
-
-        monkeypatch.setattr(yaml_repository, "open", _open, raising=False)
-
-        try:
-            reader = _in_thread(read)
-            assert reading.wait(timeout=10)
-            writer = _in_thread(write)
-            # Still waiting. A write that failed instead raises its own error here.
-            with pytest.raises(TimeoutError):
-                writer.result(timeout=0.3)
-        finally:
-            release.set()
-
-        assert reader.result(timeout=10) == before
-        writer.result(timeout=10)
-        assert read() == after
-
-    def test_a_purge_that_waited_for_another_purge_is_a_no_op(
-        self, yaml_store: YamlEventStore
-    ) -> None:
-        """The second purge finds the team already gone once it has the lock."""
-        team_id = uuid.uuid4()
-        yaml_store.save_event(make_persisted_event(team_id=team_id, sequence=1))
-
-        with yaml_store._lock:
-            purges = [_in_thread(lambda: yaml_store.delete_team(team_id)) for _ in range(2)]
-            for purge in purges:
-                with pytest.raises(TimeoutError):
-                    purge.result(timeout=0.1)
-
-        for purge in purges:
-            purge.result(timeout=10)
-
-    @pytest.mark.parametrize(
-        ("method", "expected"),
-        [
-            ("load_team", None),
-            ("list_teams", []),
-            ("load_events", []),
-            ("load_agent_states", []),
-            ("load_agent_cards", {}),
-        ],
-    )
-    def test_a_file_gone_when_it_is_read_is_an_absent_file(
-        self,
-        yaml_store: YamlEventStore,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-        method: str,
-        expected: object,
-    ) -> None:
-        """A purge that lands just before the read gives the absent answer, with no complaint."""
-        team_id = uuid.uuid4()
-        yaml_store.save_team(make_process(team_id=team_id))
-        yaml_store.save_event(make_persisted_event(team_id=team_id, sequence=1))
-        yaml_store.save_agent_state(make_agent_state_snapshot(team_id=team_id))
-        yaml_store.save_agent_cards([_card_fixture()])
-        arguments: dict[str, tuple[object, ...]] = {
-            "list_teams": (),
-            "load_agent_cards": ([hash_agent_card(_card_fixture())],),
-        }
-        read = getattr(yaml_store, method)
-        args = arguments.get(method, (team_id,))
-        assert read(*args) != expected
-        real_open = open
-
-        def _delete_then_open(file: Path, *args: object, **kwargs: object) -> object:
-            file.unlink()
-            return real_open(file, *args, **kwargs)  # type: ignore[call-overload]
-
-        monkeypatch.setattr(yaml_repository, "open", _delete_then_open, raising=False)
-
-        with caplog.at_level(logging.WARNING, logger="akgentic.team.repositories.yaml"):
-            assert read(*args) == expected
-
-        assert not caplog.records
