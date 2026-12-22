@@ -302,13 +302,7 @@ class YamlEventStore(EventStore):
         except FileNotFoundError:
             return None
         except (yaml.YAMLError, ValueError) as exc:
-            # ValueError is load-bearing, not defensive padding: a file that
-            # is not valid UTF-8 fails in _read_text's decode and surfaces as
-            # UnicodeDecodeError, a ValueError that is NOT a yaml.YAMLError.
-            # Together with the ValueError clause in _validate_team_data this
-            # reproduces exactly the one (yaml.YAMLError, ValueError) clause
-            # load_team used to have, so unreadable bytes stay a skip and never
-            # escape a list_teams call.
+            # ValueError covers a non-UTF-8 file: UnicodeDecodeError is not a YAMLError.
             logger.error("Corrupted team.yaml for team %s: %s", team_id, exc)
             return None
 
@@ -772,10 +766,10 @@ class YamlEventStore(EventStore):
         not exist, this is a no-op (no error raised).
         """
         team_dir = self._team_dir(team_id)
-        if team_dir.exists():
-            with self._lock:
+        with self._lock:
+            if team_dir.exists():
                 shutil.rmtree(team_dir)
-            logger.debug("Deleted team directory %s", team_dir)
+                logger.debug("Deleted team directory %s", team_dir)
 
     def save_agent_cards(self, cards: list[AgentCard]) -> None:
         """Persist agent cards as ``{data_dir}/agent_cards/{hash}.yaml``.

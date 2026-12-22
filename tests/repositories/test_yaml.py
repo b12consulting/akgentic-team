@@ -531,8 +531,8 @@ class TestYamlEventStoreYamlSpecific:
 
         The decode fails while the file is read and surfaces as
         ``UnicodeDecodeError`` — a ``ValueError`` subclass, not a
-        ``yaml.YAMLError``. Unreadable bytes are an
-        unparseable file like any other and must not escape the store.
+        ``yaml.YAMLError``. Unreadable bytes are an unparseable file like any
+        other and must not escape the store.
         """
         store = YamlEventStore(tmp_path)
         team_id = uuid.uuid4()
@@ -578,9 +578,7 @@ class TestYamlEventStoreYamlSpecific:
             store.load_events(team_id)
 
     @_CORRUPT_CONTENT
-    def test_load_agent_states_skips_corrupted_files(
-        self, tmp_path: Path, content: bytes
-    ) -> None:
+    def test_load_agent_states_skips_corrupted_files(self, tmp_path: Path, content: bytes) -> None:
         """A corrupted state file is skipped; valid ones are still loaded."""
         store = YamlEventStore(tmp_path)
         team_id = uuid.uuid4()
@@ -1548,6 +1546,22 @@ class TestFilesTouchedByTwoThreads:
         assert reader.result(timeout=10) == before
         writer.result(timeout=10)
         assert read() == after
+
+    def test_a_purge_that_waited_for_another_purge_is_a_no_op(
+        self, yaml_store: YamlEventStore
+    ) -> None:
+        """The second purge finds the team already gone once it has the lock."""
+        team_id = uuid.uuid4()
+        yaml_store.save_event(make_persisted_event(team_id=team_id, sequence=1))
+
+        with yaml_store._lock:
+            purges = [_in_thread(lambda: yaml_store.delete_team(team_id)) for _ in range(2)]
+            for purge in purges:
+                with pytest.raises(TimeoutError):
+                    purge.result(timeout=0.1)
+
+        for purge in purges:
+            purge.result(timeout=10)
 
     @pytest.mark.parametrize(
         ("method", "expected"),
