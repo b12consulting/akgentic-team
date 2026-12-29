@@ -151,7 +151,7 @@ class TeamCard(SerializableBaseModel):
         default_factory=list,
         description="Top-level members of the team excluding the entry point",
     )
-    message_types: list[type] = Field(
+    message_types: list[type[Message]] = Field(
         default_factory=list,
         description="Message classes the team handles; first is the default",
     )
@@ -377,7 +377,7 @@ class TeamRuntime(SerializableBaseModel):
     team_name: str | None = Field(
         default=None, description="The team's name, used in error messages"
     )
-    message_types: list[type] = Field(
+    message_types: list[type[Message]] = Field(
         default_factory=list,
         description="Message classes the team handles; first is the default",
     )
@@ -866,7 +866,7 @@ class Process(SerializableBaseModel):
         default_factory=list,
         description="One ref per role reachable from the team, including agent_profiles",
     )
-    message_types: list[type] = Field(
+    message_types: list[type[Message]] = Field(
         default_factory=list,
         description="Message classes the team handles; first is the default",
     )
