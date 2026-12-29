@@ -381,6 +381,14 @@ class TestTeamCardSerialization:
         assert len(restored.message_types) == 1
         assert restored.message_types[0] is UserMessage
 
+    def test_message_types_accepts_only_message_subclasses(self) -> None:
+        """The team builds the first class from a client's text, so it must be a ``Message``."""
+        with pytest.raises(ValidationError, match="subclass of Message"):
+            TeamCard(
+                entry_point=TeamCardMember(card=make_agent_card(name="entry", role="Entry")),
+                message_types=[AgentCard],  # type: ignore[list-item]
+            )
+
 
 class TestTeamCardFlagsProfilesHireable:
     """Every ``agent_profiles`` card is set hireable on validation, on a copy."""

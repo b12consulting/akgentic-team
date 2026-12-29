@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from akgentic.core.agent_card import AgentCard
+from akgentic.core.messages.message import Message
 from akgentic.core.utils.serializer import SerializableBaseModel
 from akgentic.team.models import (
     _HIREABLE_FIELD,
@@ -144,7 +145,7 @@ class TeamProjection(SerializableBaseModel):
     agent_cards: list[AgentCardRef] = Field(
         default_factory=list, description="One ref per role, in discovery order"
     )
-    message_types: list[type] = Field(
+    message_types: list[type[Message]] = Field(
         default_factory=list, description="Message classes the team handles"
     )
     metadata_type: type[SerializableBaseModel] | None = Field(
